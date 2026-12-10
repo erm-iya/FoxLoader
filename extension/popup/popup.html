@@ -63,6 +63,17 @@
           <span class="slider"></span>
         </label>
       </div>
+
+      <div class="toggle-row" style="align-items: center; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.06);">
+        <div class="toggle-info">
+          <span class="toggle-label" id="apiKeyLabel">API Key</span>
+          <span class="toggle-desc" id="apiKeyDesc">Required if enabled in Desktop</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:6px;">
+          <input type="password" id="apiKeyInput" placeholder="API Key..." style="width: 110px; font-size: 11px; padding: 4px 8px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.15); background: rgba(0,0,0,0.3); color: #fff;" />
+          <button id="saveApiKeyBtn" class="btn-accent-sm" style="padding: 4px 8px; font-size: 10px; border-radius: 4px; cursor: pointer;">Save</button>
+        </div>
+      </div>
     </section>
 
     <!-- Detected Media on Active Tab -->

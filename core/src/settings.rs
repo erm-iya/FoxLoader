@@ -238,37 +238,28 @@ impl Default for AppSettings {
 }
 
 pub fn resolve_config_path(filename: &str) -> std::path::PathBuf {
-    let p = std::path::Path::new(filename);
-    if p.exists() {
-        return p.to_path_buf();
-    }
-    // Check executable directory
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let candidate = dir.join(filename);
-            if candidate.exists() {
-                return candidate;
-            }
-        }
-    }
-    // Check parent directory
+    // 1. Check development directory first (D:\Project)
     if let Ok(cwd) = std::env::current_dir() {
         let candidate = cwd.join("..").join(filename);
         if candidate.exists() {
             return candidate;
         }
     }
-    // Check user profile directory
+
+    // 2. Check and prioritize User Profile
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
         let foxloader_dir = std::path::Path::new(&userprofile).join(".FoxLoader");
         let candidate = foxloader_dir.join(filename);
         if candidate.exists() {
             return candidate;
         }
-        // If it doesn't exist anywhere, create directory and return this as default
+        
+        // If it doesn't exist anywhere in priority paths, create .FoxLoader and use it
         let _ = std::fs::create_dir_all(&foxloader_dir);
         return candidate;
     }
+
+    // 3. Fallback to CWD
     std::path::PathBuf::from(filename)
 }
 

@@ -1,17 +1,37 @@
 let FoxLoaderCorePort = 2764;
+let FoxLoaderApiKey = "";
 let FoxLoader_CORE_URL = `http://127.0.0.1:${FoxLoaderCorePort}`;
 
-chrome.storage.local.get(["corePort"], (res) => {
-    if (res && res.corePort) {
-        FoxLoaderCorePort = res.corePort;
-        FoxLoader_CORE_URL = `http://127.0.0.1:${FoxLoaderCorePort}`;
+function getFoxLoaderHeaders(customHeaders = {}) {
+    const headers = { "Content-Type": "application/json", ...customHeaders };
+    if (FoxLoaderApiKey) {
+        headers["X-API-Key"] = FoxLoaderApiKey;
+        headers["Authorization"] = `Bearer ${FoxLoaderApiKey}`;
+    }
+    return headers;
+}
+
+chrome.storage.local.get(["corePort", "apiKey"], (res) => {
+    if (res) {
+        if (res.corePort) {
+            FoxLoaderCorePort = res.corePort;
+            FoxLoader_CORE_URL = `http://127.0.0.1:${FoxLoaderCorePort}`;
+        }
+        if (res.apiKey) {
+            FoxLoaderApiKey = res.apiKey;
+        }
     }
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && changes.corePort) {
-        FoxLoaderCorePort = changes.corePort.newValue || 2764;
-        FoxLoader_CORE_URL = `http://127.0.0.1:${FoxLoaderCorePort}`;
+    if (area === "local") {
+        if (changes.corePort) {
+            FoxLoaderCorePort = changes.corePort.newValue || 2764;
+            FoxLoader_CORE_URL = `http://127.0.0.1:${FoxLoaderCorePort}`;
+        }
+        if (changes.apiKey) {
+            FoxLoaderApiKey = changes.apiKey.newValue || "";
+        }
     }
 });
 
@@ -80,7 +100,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             try {
                 await fetch(`${FoxLoader_CORE_URL}/batch_add`, {
                     method: "POST",
-                    headers: { "Content-Type": "application/json" },
+                    headers: getFoxLoaderHeaders(),
                     body: JSON.stringify({ items })
                 });
                 showNotification("FoxLoader Batch Download Added", `Added ${items.length} link(s) to ${queue}.`);
@@ -109,7 +129,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             try {
                 await fetch(`${FoxLoader_CORE_URL}/batch_add`, {
                     method: "POST",
-                    headers: { "Content-Type": "application/json" },
+                    headers: getFoxLoaderHeaders(),
                     body: JSON.stringify({ items })
                 });
                 showNotification("Batch Download Added", `Added ${items.length} link(s) to ${queue}.`);
@@ -188,9 +208,7 @@ async function sendToCore(url, fileName) {
 
         const response = await fetch(`${FoxLoader_CORE_URL}/add_interactive`, {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
+            headers: getFoxLoaderHeaders(),
             body: JSON.stringify(payload),
             signal: controller.signal
         });
@@ -240,9 +258,7 @@ async function sendBatchInteractiveToCore(pageUrl, pageTitle, links) {
 
         const response = await fetch(`${FoxLoader_CORE_URL}/add_batch_interactive`, {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
+            headers: getFoxLoaderHeaders(),
             body: JSON.stringify(payload),
             signal: controller.signal
         });

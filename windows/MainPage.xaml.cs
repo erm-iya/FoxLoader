@@ -26,12 +26,16 @@ namespace ErmiyaDesktop
         private List<DownloadItemViewModel> _itemsToDelete = new();
         private string _currentSortCol = "FileName";
         private bool _currentSortAscending = true;
+        private AppSettingsModel _currentSettings = new();
+        private ObservableCollection<QueueOrderItemViewModel> _editingQueueItems = new();
+        private string _activeContextQueueId = "main";
 
         public MainPage()
         {
             try
             {
                 this.InitializeComponent();
+                LoadQueuesAndSettings();
                 DownloadsList.ItemsSource = Downloads;
                 BatchAllLinksListView.ItemsSource = BatchAllLinks;
                 NavView.SelectedItem = NavView.MenuItems[0];
@@ -126,8 +130,12 @@ namespace ErmiyaDesktop
                         var vm = _allDownloads.FirstOrDefault(d => d.Id == status.Id);
                         if (vm == null)
                         {
-                            vm = new DownloadItemViewModel { Id = status.Id, FileName = status.FileName, Url = status.Url, SavePath = status.SavePath };
+                            vm = new DownloadItemViewModel { Id = status.Id, FileName = status.FileName, Url = status.Url, SavePath = status.SavePath, Queue = status.Queue };
                             _allDownloads.Add(vm);
+                        }
+                        else
+                        {
+                            vm.Queue = status.Queue;
                         }
 
                         // Calculate speed with rolling Exponential Moving Average (EMA)
@@ -304,7 +312,7 @@ namespace ErmiyaDesktop
             var text = BatchUrlsTextBox.Text;
             if (string.IsNullOrWhiteSpace(text)) return;
             var lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            var queue = BatchQueueComboBox.SelectedItem is ComboBoxItem cbi ? cbi.Content.ToString() : "Main Queue";
+            var queue = BatchQueueComboBox.SelectedItem is ComboBoxItem cbi ? (cbi.Tag?.ToString() ?? cbi.Content?.ToString() ?? "main") : "main";
 
             bool routeByCategory = BatchRoutingRadio.SelectedIndex == 0;
             var customSavePath = BatchSavePathBox.Text;
@@ -458,7 +466,7 @@ namespace ErmiyaDesktop
             var fileName = FileNameTextBox.Text;
             var savePath = SavePathTextBox.Text;
             bool startImmediately = StartNowCheckBox.IsChecked ?? true;
-            string queueName = QueueComboBox.SelectedItem is ComboBoxItem cbi && cbi.Content != null ? cbi.Content.ToString()! : "Main Queue";
+            string queueName = QueueComboBox.SelectedItem is ComboBoxItem cbi ? (cbi.Tag?.ToString() ?? cbi.Content?.ToString() ?? "main") : "main";
             
             if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(fileName)) return;
 
@@ -467,13 +475,21 @@ namespace ErmiyaDesktop
                 FileName = fileName, 
                 Url = url,
                 SavePath = savePath,
+                Queue = queueName,
                 Status = startImmediately ? "Connecting to Rust Core..." : "Paused", 
                 Progress = 0,
                 TotalSizeText = "Unknown",
                 SpeedText = "0 MB/s",
                 RemainingText = "Estimating..."
             };
-            Downloads.Add(item);
+            if (!_allDownloads.Contains(item))
+            {
+                _allDownloads.Add(item);
+            }
+            if (MatchesFilter(item))
+            {
+                Downloads.Add(item);
+            }
             UrlTextBox.Text = string.Empty;
 
             try 
@@ -670,19 +686,35 @@ namespace ErmiyaDesktop
             {
                 var contextItem = mfi.DataContext as DownloadItemViewModel;
                 var targets = GetSelectedDownloads(contextItem);
-                string queueName = mfi.Tag?.ToString() ?? "Main Queue";
+                string queueId = mfi.Tag?.ToString() ?? "main";
+                var q = _currentSettings.Queues.FirstOrDefault(x => string.Equals(x.Id, queueId, StringComparison.OrdinalIgnoreCase) || string.Equals(x.Name, queueId, StringComparison.OrdinalIgnoreCase));
+                string targetId = q?.Id ?? queueId;
+                string targetName = q?.Name ?? targetId;
+
                 using var client = new HttpClient();
                 foreach (var item in targets)
                 {
                     try
                     {
-                        var payload = new { queue = queueName, item_id = item.Id };
+                        var payload = new { item_id = item.Id, queue = targetId };
                         var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                        await client.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_reorder", content);
-                        item.Status = $"Moved to {queueName}";
+                        var response = await client.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_move", content);
+                        if (response.IsSuccessStatusCode)
+                        {
+                            item.Queue = targetId;
+                            item.Status = $"Moved to {targetName}";
+                        }
+                        else
+                        {
+                            ShowNotification($"Failed to move download (HTTP {(int)response.StatusCode})", InfoBarSeverity.Error);
+                        }
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        ShowNotification($"Failed to move download: {ex.Message}", InfoBarSeverity.Error);
+                    }
                 }
+                ApplyFilter();
             }
         }
 
@@ -1336,6 +1368,7 @@ namespace ErmiyaDesktop
             SettingsView.Visibility = Visibility.Collapsed;
             DownloadsViewGrid.Visibility = Visibility.Visible;
             NavView.IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed;
+            LoadQueuesAndSettings();
 
             if (restoreNavSelection)
             {
@@ -1430,10 +1463,44 @@ namespace ErmiyaDesktop
             if (_currentFilter == "cat_music") return ext == ".mp3" || ext == ".wav" || ext == ".ogg" || ext == ".flac";
             if (_currentFilter == "cat_progs") return ext == ".exe" || ext == ".msi" || ext == ".apk" || ext == ".dmg";
             if (_currentFilter == "cat_video") return ext == ".mp4" || ext == ".mkv" || ext == ".avi" || ext == ".mov";
-            if (_currentFilter == "queue_main") return true;
-            if (_currentFilter == "queue_night") return true;
+            if (_currentFilter == "queue_main")
+            {
+                return MatchesQueue(item, "main");
+            }
+            if (_currentFilter == "queue_night")
+            {
+                return MatchesQueue(item, "night");
+            }
+            if (_currentFilter.StartsWith("queue_"))
+            {
+                string targetQ = _currentFilter.Substring(6);
+                return MatchesQueue(item, targetQ);
+            }
             
             return true;
+        }
+
+        private bool MatchesQueue(DownloadItemViewModel item, string targetQueueId)
+        {
+            var q = _currentSettings.Queues.FirstOrDefault(x => string.Equals(x.Id, targetQueueId, StringComparison.OrdinalIgnoreCase));
+            string qName = q?.Name ?? targetQueueId;
+
+            if (string.Equals(targetQueueId, "main", StringComparison.OrdinalIgnoreCase))
+            {
+                return string.Equals(item.Queue, "main", StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(item.Queue, "main queue", StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(item.Queue, qName, StringComparison.OrdinalIgnoreCase) ||
+                       string.IsNullOrEmpty(item.Queue);
+            }
+            if (string.Equals(targetQueueId, "night", StringComparison.OrdinalIgnoreCase))
+            {
+                return string.Equals(item.Queue, "night", StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(item.Queue, "night queue", StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(item.Queue, qName, StringComparison.OrdinalIgnoreCase);
+            }
+
+            return string.Equals(item.Queue, targetQueueId, StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(item.Queue, qName, StringComparison.OrdinalIgnoreCase);
         }
 
         private static string FormatRemainingTime(long totalSeconds)
@@ -1452,6 +1519,640 @@ namespace ErmiyaDesktop
             }
             return $"{ts.Days} d {ts.Hours} hr";
         }
+
+        #region Queue Management & Context Actions
+
+        private void LoadQueuesAndSettings()
+        {
+            try
+            {
+                _currentSettings = SettingsStorage.LoadFromDisk();
+                _currentSettings.Queues ??= new();
+                if (_currentSettings.Queues.Count == 0)
+                {
+                    _currentSettings.Queues.Add(new QueueConfigModel { Id = "main", Name = "Main Queue", MaxConcurrent = 3, StopOnEmpty = true });
+                    _currentSettings.Queues.Add(new QueueConfigModel { Id = "night", Name = "Night Queue", MaxConcurrent = 2, StopOnEmpty = true, SchedulerEnabled = true, StartTime = "02:00", StopTime = "07:00", PowerActionOnFinish = "Sleep" });
+                }
+                RefreshQueuesInSidebar();
+                PopulateQueueComboBoxes();
+            }
+            catch { }
+        }
+
+        private void RefreshQueuesInSidebar()
+        {
+            try
+            {
+                if (NavView?.MenuItems == null) return;
+
+                int headerIdx = -1;
+                for (int i = 0; i < NavView.MenuItems.Count; i++)
+                {
+                    if (NavView.MenuItems[i] is NavigationViewItemHeader hdr && (hdr.Name == "HeaderQueues" || hdr == HeaderQueues))
+                    {
+                        headerIdx = i;
+                        break;
+                    }
+                }
+
+                if (headerIdx == -1) return;
+
+                // Remove previous dynamic queue items after HeaderQueues
+                while (NavView.MenuItems.Count > headerIdx + 1)
+                {
+                    NavView.MenuItems.RemoveAt(NavView.MenuItems.Count - 1);
+                }
+
+                // Add configured queues from settings
+                foreach (var q in _currentSettings.Queues)
+                {
+                    var navItem = new NavigationViewItem
+                    {
+                        Content = q.Name,
+                        Tag = $"queue_{q.Id}",
+                        Icon = new FontIcon { Glyph = (q.Id == "night" ? "\uE708" : "\uE8FD") },
+                        ContextFlyout = CreateQueueContextFlyout(q.Id)
+                    };
+                    NavView.MenuItems.Add(navItem);
+                }
+            }
+            catch { }
+        }
+
+        private void PopulateQueueComboBoxes()
+        {
+            try
+            {
+                if (QueueComboBox != null)
+                {
+                    string prevSelected = (QueueComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
+                    QueueComboBox.Items.Clear();
+                    int selectIdx = 0;
+                    for (int i = 0; i < _currentSettings.Queues.Count; i++)
+                    {
+                        var q = _currentSettings.Queues[i];
+                        QueueComboBox.Items.Add(new ComboBoxItem { Content = q.Name, Tag = q.Id });
+                        if (q.Name == prevSelected || q.Id == prevSelected) selectIdx = i;
+                    }
+                    if (QueueComboBox.Items.Count > 0) QueueComboBox.SelectedIndex = selectIdx;
+                }
+                if (BatchQueueComboBox != null)
+                {
+                    string prevSelected = (BatchQueueComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "";
+                    BatchQueueComboBox.Items.Clear();
+                    int selectIdx = 0;
+                    for (int i = 0; i < _currentSettings.Queues.Count; i++)
+                    {
+                        var q = _currentSettings.Queues[i];
+                        BatchQueueComboBox.Items.Add(new ComboBoxItem { Content = q.Name, Tag = q.Id });
+                        if (q.Name == prevSelected || q.Id == prevSelected) selectIdx = i;
+                    }
+                    if (BatchQueueComboBox.Items.Count > 0) BatchQueueComboBox.SelectedIndex = selectIdx;
+                }
+            }
+            catch { }
+        }
+
+        private void RowContextMenu_Opening(object? sender, object e)
+        {
+            if (sender is MenuFlyout flyout)
+            {
+                var moveSubItem = flyout.Items.OfType<MenuFlyoutSubItem>().FirstOrDefault(x => x.Text == "Move to Queue");
+                if (moveSubItem != null)
+                {
+                    moveSubItem.Items.Clear();
+                    foreach (var q in _currentSettings.Queues)
+                    {
+                        var item = new MenuFlyoutItem { Text = q.Name, Tag = q.Id };
+                        item.Click += MenuMoveQueue_Click;
+                        moveSubItem.Items.Add(item);
+                    }
+                }
+            }
+        }
+
+        private MenuFlyout CreateQueueContextFlyout(string queueId)
+        {
+            var flyout = new MenuFlyout();
+
+            var startItem = new MenuFlyoutItem { Text = "Start Queue", Tag = queueId, Icon = new FontIcon { Glyph = "\uE768" } };
+            startItem.Click += QueueMenuStart_Click;
+            flyout.Items.Add(startItem);
+
+            var stopItem = new MenuFlyoutItem { Text = "Stop Queue", Tag = queueId, Icon = new FontIcon { Glyph = "\uE769" } };
+            stopItem.Click += QueueMenuStop_Click;
+            flyout.Items.Add(stopItem);
+
+            flyout.Items.Add(new MenuFlyoutSeparator());
+
+            var editItem = new MenuFlyoutItem { Text = "Edit Queue...", Tag = queueId, Icon = new FontIcon { Glyph = "\uE70F" } };
+            editItem.Click += QueueMenuEdit_Click;
+            flyout.Items.Add(editItem);
+
+            var emptyItem = new MenuFlyoutItem { Text = "Empty Queue", Tag = queueId, Icon = new FontIcon { Glyph = "\uE74D" } };
+            emptyItem.Click += QueueMenuEmpty_Click;
+            flyout.Items.Add(emptyItem);
+
+            var deleteItem = new MenuFlyoutItem { Text = "Delete Queue...", Tag = queueId, Icon = new FontIcon { Glyph = "\uE74D" } };
+            deleteItem.Click += QueueMenuDelete_Click;
+            flyout.Items.Add(deleteItem);
+
+            flyout.Items.Add(new MenuFlyoutSeparator());
+
+            var createItem = new MenuFlyoutItem { Text = "Create New Queue...", Tag = queueId, Icon = new FontIcon { Glyph = "\uE710" } };
+            createItem.Click += QueueMenuCreate_Click;
+            flyout.Items.Add(createItem);
+
+            return flyout;
+        }
+
+        private void ShowNotification(string message, InfoBarSeverity severity = InfoBarSeverity.Informational)
+        {
+            if (PageNotification != null)
+            {
+                PageNotification.Message = message;
+                PageNotification.Severity = severity;
+                PageNotification.IsOpen = true;
+            }
+        }
+
+        private async System.Threading.Tasks.Task SyncSettingsToCoreAsync()
+        {
+            try
+            {
+                using var client = new HttpClient();
+                var json = JsonSerializer.Serialize(_currentSettings);
+                var content = new StringContent(json, Encoding.UTF8, "application/json");
+                await client.PostAsync(FoxLoaderConfig.BaseUrl + "/settings", content);
+            }
+            catch { }
+        }
+
+        private async void QueueMenuStart_Click(object sender, RoutedEventArgs e)
+        {
+            string queueId = (sender as FrameworkElement)?.Tag?.ToString() ?? _activeContextQueueId;
+            var q = _currentSettings.Queues.FirstOrDefault(x => x.Id == queueId);
+            string qName = q?.Name ?? queueId;
+
+            try
+            {
+                using var client = new HttpClient();
+                var payload = new { queue_id = queueId };
+                var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                var response = await client.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_start", content);
+                if (response.IsSuccessStatusCode)
+                {
+                    ShowNotification($"Queue '{qName}' started.", InfoBarSeverity.Success);
+                }
+                else
+                {
+                    ShowNotification($"Failed to start queue '{qName}' (HTTP {(int)response.StatusCode}).", InfoBarSeverity.Error);
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowNotification($"Failed to start queue '{qName}': {ex.Message}", InfoBarSeverity.Error);
+            }
+        }
+
+        private async void QueueMenuStop_Click(object sender, RoutedEventArgs e)
+        {
+            string queueId = (sender as FrameworkElement)?.Tag?.ToString() ?? _activeContextQueueId;
+            var q = _currentSettings.Queues.FirstOrDefault(x => x.Id == queueId);
+            string qName = q?.Name ?? queueId;
+
+            try
+            {
+                using var client = new HttpClient();
+                var payload = new { queue_id = queueId };
+                var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                var response = await client.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_stop", content);
+                if (response.IsSuccessStatusCode)
+                {
+                    ShowNotification($"Queue '{qName}' stopped.", InfoBarSeverity.Informational);
+                }
+                else
+                {
+                    ShowNotification($"Failed to stop queue '{qName}' (HTTP {(int)response.StatusCode}).", InfoBarSeverity.Error);
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowNotification($"Failed to stop queue '{qName}': {ex.Message}", InfoBarSeverity.Error);
+            }
+        }
+
+        private async void QueueMenuEdit_Click(object sender, RoutedEventArgs e)
+        {
+            string queueId = (sender as FrameworkElement)?.Tag?.ToString() ?? _activeContextQueueId;
+            _activeContextQueueId = queueId;
+            var q = _currentSettings.Queues.FirstOrDefault(x => x.Id == queueId);
+            if (q == null) return;
+
+            EditQueueDialog.XamlRoot = this.XamlRoot;
+            EditQueueDialog.Title = $"Edit Queue: {q.Name}";
+            EditQueueNameBox.Text = q.Name;
+            EditQueueMaxConcurrentBox.Value = q.MaxConcurrent > 0 ? q.MaxConcurrent : 3;
+            EditQueueAutoStopToggle.IsOn = q.StopOnEmpty;
+
+            EditQueuePowerActionCombo.SelectedIndex = q.PowerActionOnFinish switch
+            {
+                "Shutdown" => 1,
+                "Sleep" => 2,
+                "Hibernate" => 3,
+                _ => 0
+            };
+
+            bool hasStart = !string.IsNullOrEmpty(q.StartTime);
+            EditQueueSchedStartToggle.IsOn = hasStart;
+            EditQueueStartTimePicker.IsEnabled = hasStart;
+            if (TimeSpan.TryParse(q.StartTime, out var st)) EditQueueStartTimePicker.Time = st;
+            else EditQueueStartTimePicker.Time = new TimeSpan(2, 0, 0);
+
+            bool hasStop = !string.IsNullOrEmpty(q.StopTime);
+            EditQueueSchedStopToggle.IsOn = hasStop;
+            EditQueueStopTimePicker.IsEnabled = hasStop;
+            if (TimeSpan.TryParse(q.StopTime, out var sp)) EditQueueStopTimePicker.Time = sp;
+            else EditQueueStopTimePicker.Time = new TimeSpan(7, 0, 0);
+
+            var days = q.ActiveDays ?? new List<byte> { 1, 2, 3, 4, 5, 6, 7 };
+            EditQueueDayMon.IsChecked = days.Contains(1);
+            EditQueueDayTue.IsChecked = days.Contains(2);
+            EditQueueDayWed.IsChecked = days.Contains(3);
+            EditQueueDayThu.IsChecked = days.Contains(4);
+            EditQueueDayFri.IsChecked = days.Contains(5);
+            EditQueueDaySat.IsChecked = days.Contains(6);
+            EditQueueDaySun.IsChecked = days.Contains(7);
+
+            // Populate items list for download sequence reordering
+            _editingQueueItems.Clear();
+            var queueItems = _allDownloads.Where(d => MatchesQueue(d, q.Id)).ToList();
+            for (int i = 0; i < queueItems.Count; i++)
+            {
+                var item = queueItems[i];
+                _editingQueueItems.Add(new QueueOrderItemViewModel
+                {
+                    OrderIndex = i + 1,
+                    Id = item.Id,
+                    FileName = item.FileName,
+                    TotalSizeText = item.TotalSizeText,
+                    Status = item.Status
+                });
+            }
+            EditQueueItemsListView.ItemsSource = _editingQueueItems;
+
+            await EditQueueDialog.ShowAsync();
+        }
+
+        private void EditQueueSchedStartToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (EditQueueStartTimePicker != null)
+            {
+                EditQueueStartTimePicker.IsEnabled = EditQueueSchedStartToggle.IsOn;
+            }
+        }
+
+        private void EditQueueSchedStopToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (EditQueueStopTimePicker != null)
+            {
+                EditQueueStopTimePicker.IsEnabled = EditQueueSchedStopToggle.IsOn;
+            }
+        }
+
+        private void EditQueueMoveUpBtn_Click(object sender, RoutedEventArgs e)
+        {
+            int idx = EditQueueItemsListView.SelectedIndex;
+            if (idx > 0)
+            {
+                _editingQueueItems.Move(idx, idx - 1);
+                RefreshOrderBadges();
+                EditQueueItemsListView.SelectedIndex = idx - 1;
+            }
+        }
+
+        private void EditQueueMoveDownBtn_Click(object sender, RoutedEventArgs e)
+        {
+            int idx = EditQueueItemsListView.SelectedIndex;
+            if (idx >= 0 && idx < _editingQueueItems.Count - 1)
+            {
+                _editingQueueItems.Move(idx, idx + 1);
+                RefreshOrderBadges();
+                EditQueueItemsListView.SelectedIndex = idx + 1;
+            }
+        }
+
+        private void EditQueueRemoveItemBtn_Click(object sender, RoutedEventArgs e)
+        {
+            int idx = EditQueueItemsListView.SelectedIndex;
+            if (idx >= 0)
+            {
+                _editingQueueItems.RemoveAt(idx);
+                RefreshOrderBadges();
+            }
+        }
+
+        private void RefreshOrderBadges()
+        {
+            for (int i = 0; i < _editingQueueItems.Count; i++)
+            {
+                _editingQueueItems[i].OrderIndex = i + 1;
+            }
+        }
+
+        private async void EditQueueDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
+        {
+            var q = _currentSettings.Queues.FirstOrDefault(x => x.Id == _activeContextQueueId);
+            if (q == null) return;
+
+            string oldName = q.Name;
+            string newName = EditQueueNameBox.Text.Trim();
+            if (!string.IsNullOrEmpty(newName)) q.Name = newName;
+
+            q.MaxConcurrent = (uint)Math.Max(1, EditQueueMaxConcurrentBox.Value);
+            q.StopOnEmpty = EditQueueAutoStopToggle.IsOn;
+            q.PowerActionOnFinish = (EditQueuePowerActionCombo.SelectedItem is ComboBoxItem cbi && cbi.Content != null)
+                ? cbi.Content.ToString()!
+                : "None";
+
+            q.StartTime = EditQueueSchedStartToggle.IsOn ? EditQueueStartTimePicker.Time.ToString(@"hh\:mm") : null;
+            q.StopTime = EditQueueSchedStopToggle.IsOn ? EditQueueStopTimePicker.Time.ToString(@"hh\:mm") : null;
+            q.SchedulerEnabled = EditQueueSchedStartToggle.IsOn || EditQueueSchedStopToggle.IsOn;
+
+            var days = new List<byte>();
+            if (EditQueueDayMon.IsChecked == true) days.Add(1);
+            if (EditQueueDayTue.IsChecked == true) days.Add(2);
+            if (EditQueueDayWed.IsChecked == true) days.Add(3);
+            if (EditQueueDayThu.IsChecked == true) days.Add(4);
+            if (EditQueueDayFri.IsChecked == true) days.Add(5);
+            if (EditQueueDaySat.IsChecked == true) days.Add(6);
+            if (EditQueueDaySun.IsChecked == true) days.Add(7);
+            q.ActiveDays = days.Count > 0 ? days : new List<byte> { 1, 2, 3, 4, 5, 6, 7 };
+
+            // Save settings to disk and sync with core
+            SettingsStorage.SaveToDisk(_currentSettings);
+            await SyncSettingsToCoreAsync();
+
+            // Apply reorder to Core
+            var orderedIds = _editingQueueItems.Select(x => x.Id).ToList();
+            try
+            {
+                using var client = new HttpClient();
+                var reorderPayload = new { queue_id = q.Id, item_ids = orderedIds };
+                var content = new StringContent(JsonSerializer.Serialize(reorderPayload), Encoding.UTF8, "application/json");
+                await client.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_reorder", content);
+            }
+            catch { }
+
+            // Handle items unassigned/removed from this queue during editing
+            var currentQItems = _allDownloads.Where(d => MatchesQueue(d, q.Id)).ToList();
+            foreach (var item in currentQItems)
+            {
+                if (!orderedIds.Contains(item.Id))
+                {
+                    item.Queue = "Main Queue";
+                    try
+                    {
+                        using var client = new HttpClient();
+                        var mvPayload = new { item_id = item.Id, queue = "main" };
+                        var mvContent = new StringContent(JsonSerializer.Serialize(mvPayload), Encoding.UTF8, "application/json");
+                        await client.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_move", mvContent);
+                    }
+                    catch { }
+                }
+            }
+
+            // Sync item names if queue name changed
+            if (oldName != q.Name)
+            {
+                foreach (var item in _allDownloads)
+                {
+                    if (string.Equals(item.Queue, oldName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        item.Queue = q.Name;
+                    }
+                }
+            }
+
+            RefreshQueuesInSidebar();
+            PopulateQueueComboBoxes();
+            ApplyFilter();
+            ShowNotification($"Queue '{q.Name}' updated successfully.", InfoBarSeverity.Success);
+        }
+
+        private async void QueueMenuEmpty_Click(object sender, RoutedEventArgs e)
+        {
+            string queueId = (sender as FrameworkElement)?.Tag?.ToString() ?? _activeContextQueueId;
+            _activeContextQueueId = queueId;
+            var q = _currentSettings.Queues.FirstOrDefault(x => x.Id == queueId);
+            if (q == null) return;
+
+            EmptyQueueDialog.XamlRoot = this.XamlRoot;
+            EmptyQueuePromptText.Text = $"Are you sure you want to empty queue '{q.Name}'?";
+            await EmptyQueueDialog.ShowAsync();
+        }
+
+        private async void EmptyQueueDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
+        {
+            var q = _currentSettings.Queues.FirstOrDefault(x => x.Id == _activeContextQueueId);
+            if (q == null) return;
+
+            try
+            {
+                using var client = new HttpClient();
+                var payload = new { queue_id = q.Id };
+                var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                await client.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_empty", content);
+            }
+            catch { }
+
+            var matching = _allDownloads.Where(d => MatchesQueue(d, q.Id)).ToList();
+            foreach (var item in matching)
+            {
+                item.Queue = "Main Queue";
+            }
+
+            ApplyFilter();
+            ShowNotification($"Queue '{q.Name}' emptied.", InfoBarSeverity.Informational);
+        }
+
+        private async void QueueMenuDelete_Click(object sender, RoutedEventArgs e)
+        {
+            string queueId = (sender as FrameworkElement)?.Tag?.ToString() ?? _activeContextQueueId;
+            _activeContextQueueId = queueId;
+
+            if (queueId == "main")
+            {
+                ShowNotification("The default 'Main Queue' cannot be deleted. You can edit or empty it.", InfoBarSeverity.Warning);
+                return;
+            }
+
+            var q = _currentSettings.Queues.FirstOrDefault(x => x.Id == queueId);
+            if (q == null) return;
+
+            DeleteQueueDialog.XamlRoot = this.XamlRoot;
+            DeleteQueuePromptText.Text = $"Are you sure you want to delete queue '{q.Name}'?";
+
+            DeleteQueueTargetCombo.Items.Clear();
+            foreach (var other in _currentSettings.Queues)
+            {
+                if (other.Id != queueId)
+                {
+                    DeleteQueueTargetCombo.Items.Add(new ComboBoxItem { Content = other.Name, Tag = other.Id });
+                }
+            }
+            if (DeleteQueueTargetCombo.Items.Count > 0) DeleteQueueTargetCombo.SelectedIndex = 0;
+
+            DeleteQueueKeepFilesRadio.IsChecked = true;
+            DeleteQueueTransferRadio.IsChecked = false;
+            DeleteQueueWithFilesRadio.IsChecked = false;
+            DeleteQueueTargetCombo.IsEnabled = false;
+
+            await DeleteQueueDialog.ShowAsync();
+        }
+
+        private void DeleteQueueTransferRadio_Checked(object sender, RoutedEventArgs e)
+        {
+            if (DeleteQueueTargetCombo != null) DeleteQueueTargetCombo.IsEnabled = true;
+        }
+
+        private void DeleteQueueTransferRadio_Unchecked(object sender, RoutedEventArgs e)
+        {
+            if (DeleteQueueTargetCombo != null) DeleteQueueTargetCombo.IsEnabled = false;
+        }
+
+        private async void DeleteQueueDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
+        {
+            var q = _currentSettings.Queues.FirstOrDefault(x => x.Id == _activeContextQueueId);
+            if (q == null) return;
+
+            var queueItems = _allDownloads.Where(d => MatchesQueue(d, q.Id)).ToList();
+
+            if (DeleteQueueWithFilesRadio.IsChecked == true)
+            {
+                using var client = new HttpClient();
+                foreach (var item in queueItems)
+                {
+                    try
+                    {
+                        var payload = new { id = item.Id, delete_from_disk = true };
+                        var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                        await client.PostAsync(FoxLoaderConfig.BaseUrl + "/delete", content);
+                    }
+                    catch { }
+                    _allDownloads.Remove(item);
+                    Downloads.Remove(item);
+                }
+            }
+            else if (DeleteQueueKeepFilesRadio.IsChecked == true)
+            {
+                using var client = new HttpClient();
+                foreach (var item in queueItems)
+                {
+                    try
+                    {
+                        var payload = new { id = item.Id, delete_from_disk = false };
+                        var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                        await client.PostAsync(FoxLoaderConfig.BaseUrl + "/delete", content);
+                    }
+                    catch { }
+                    _allDownloads.Remove(item);
+                    Downloads.Remove(item);
+                }
+            }
+            else if (DeleteQueueTransferRadio.IsChecked == true)
+            {
+                string targetQId = (DeleteQueueTargetCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "main";
+                var targetQ = _currentSettings.Queues.FirstOrDefault(x => x.Id == targetQId);
+                string targetQName = targetQ?.Name ?? "Main Queue";
+
+                using var client = new HttpClient();
+                foreach (var item in queueItems)
+                {
+                    try
+                    {
+                        var payload = new { item_id = item.Id, queue = targetQId };
+                        var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                        await client.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_move", content);
+                    }
+                    catch { }
+                    item.Queue = targetQName;
+                }
+            }
+
+            _currentSettings.Queues.Remove(q);
+            SettingsStorage.SaveToDisk(_currentSettings);
+            await SyncSettingsToCoreAsync();
+
+            if (_currentFilter == $"queue_{q.Id}")
+            {
+                _currentFilter = "all";
+                if (NavView.MenuItems.Count > 0) NavView.SelectedItem = NavView.MenuItems[0];
+            }
+
+            RefreshQueuesInSidebar();
+            PopulateQueueComboBoxes();
+            ApplyFilter();
+            ShowNotification($"Queue '{q.Name}' deleted.", InfoBarSeverity.Informational);
+        }
+
+        private async void QueueMenuCreate_Click(object sender, RoutedEventArgs e)
+        {
+            CreateQueueDialog.XamlRoot = this.XamlRoot;
+            NewQueueNameBox.Text = string.Empty;
+            NewQueueMaxConcurrentBox.Value = 3;
+            NewQueueAutoStopToggle.IsOn = true;
+            NewQueuePowerActionCombo.SelectedIndex = 0;
+            NewQueueSchedStartToggle.IsOn = false;
+            NewQueueSchedStopToggle.IsOn = false;
+            await CreateQueueDialog.ShowAsync();
+        }
+
+        private async void CreateQueueDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
+        {
+            string name = NewQueueNameBox.Text.Trim();
+            if (string.IsNullOrWhiteSpace(name)) return;
+
+            string rawId = System.Text.RegularExpressions.Regex.Replace(name.ToLower(), @"[^a-z0-9]", "_");
+            if (string.IsNullOrEmpty(rawId) || _currentSettings.Queues.Any(x => x.Id == rawId))
+            {
+                rawId = $"{rawId}_{Guid.NewGuid().ToString("N")[..4]}";
+            }
+
+            var newQueue = new QueueConfigModel
+            {
+                Id = rawId,
+                Name = name,
+                MaxConcurrent = (uint)Math.Max(1, NewQueueMaxConcurrentBox.Value),
+                StopOnEmpty = NewQueueAutoStopToggle.IsOn,
+                PowerActionOnFinish = (NewQueuePowerActionCombo.SelectedItem is ComboBoxItem cbi && cbi.Content != null)
+                    ? cbi.Content.ToString()!
+                    : "None",
+                StartTime = NewQueueSchedStartToggle.IsOn ? NewQueueStartTimePicker.Time.ToString(@"hh\:mm") : null,
+                StopTime = NewQueueSchedStopToggle.IsOn ? NewQueueStopTimePicker.Time.ToString(@"hh\:mm") : null,
+                SchedulerEnabled = NewQueueSchedStartToggle.IsOn || NewQueueSchedStopToggle.IsOn,
+                ActiveDays = new List<byte> { 1, 2, 3, 4, 5, 6, 7 }
+            };
+
+            _currentSettings.Queues.Add(newQueue);
+            SettingsStorage.SaveToDisk(_currentSettings);
+            await SyncSettingsToCoreAsync();
+
+            RefreshQueuesInSidebar();
+            PopulateQueueComboBoxes();
+
+            var newNavItem = NavView.MenuItems.OfType<NavigationViewItem>().FirstOrDefault(x => x.Tag?.ToString() == $"queue_{newQueue.Id}");
+            if (newNavItem != null)
+            {
+                NavView.SelectedItem = newNavItem;
+                _currentFilter = $"queue_{newQueue.Id}";
+                ApplyFilter();
+            }
+
+            ShowNotification($"Queue '{name}' created successfully.", InfoBarSeverity.Success);
+        }
+
+        #endregion
     }
 
     public class AddDownloadRes {
@@ -1489,6 +2190,9 @@ namespace ErmiyaDesktop
         
         [JsonPropertyName("save_path")]
         public string SavePath { get; set; } = string.Empty;
+
+        [JsonPropertyName("queue")]
+        public string Queue { get; set; } = "main";
         
         [JsonPropertyName("total_size")]
         public ulong? TotalSize { get; set; }
@@ -1524,6 +2228,13 @@ namespace ErmiyaDesktop
         { 
             get => _savePath; 
             set { _savePath = value; PropertyChanged?.Invoke(this, new(nameof(SavePath))); } 
+        }
+
+        private string _queue = "main";
+        public string Queue
+        {
+            get => _queue;
+            set { _queue = value; PropertyChanged?.Invoke(this, new(nameof(Queue))); }
         }
 
         private ObservableCollection<ChunkViewModel> _chunks = new();
@@ -1677,5 +2388,25 @@ namespace ErmiyaDesktop
         {
             throw new NotImplementedException();
         }
+    }
+
+    [Microsoft.UI.Xaml.Data.Bindable]
+    public class QueueOrderItemViewModel : System.ComponentModel.INotifyPropertyChanged
+    {
+        public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
+        private void OnPropertyChanged(string prop) => PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(prop));
+
+        private int _orderIndex = 1;
+        public int OrderIndex
+        {
+            get => _orderIndex;
+            set { _orderIndex = value; OnPropertyChanged(nameof(OrderIndex)); OnPropertyChanged(nameof(OrderBadge)); }
+        }
+        public string OrderBadge => $"#{OrderIndex}";
+
+        public ulong Id { get; set; }
+        public string FileName { get; set; } = string.Empty;
+        public string TotalSizeText { get; set; } = string.Empty;
+        public string Status { get; set; } = string.Empty;
     }
 }

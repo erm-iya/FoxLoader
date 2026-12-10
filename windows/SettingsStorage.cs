@@ -12,10 +12,10 @@ namespace ErmiyaDesktop
         {
             var candidates = new List<string>
             {
-                Path.Combine(AppContext.BaseDirectory, "settings.json"),
-                Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "settings.json")),
                 @"D:\Project\Ermiya_Download_Manager\settings.json",
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".FoxLoader", "settings.json")
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".FoxLoader", "settings.json"),
+                Path.Combine(AppContext.BaseDirectory, "settings.json"),
+                Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "settings.json"))
             };
 
             foreach (var candidate in candidates)
@@ -85,20 +85,20 @@ namespace ErmiyaDesktop
                 var primaryDir = Path.GetDirectoryName(primaryPath);
                 if (!string.IsNullOrEmpty(primaryDir) && !Directory.Exists(primaryDir))
                 {
-                    Directory.CreateDirectory(primaryDir);
+                    try { Directory.CreateDirectory(primaryDir); } catch {}
                 }
-                File.WriteAllText(primaryPath, json);
+                try { File.WriteAllText(primaryPath, json); } catch {}
 
                 // 2. Also keep a synced backup in ~/.FoxLoader/settings.json
                 var userFoxLoaderDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".FoxLoader");
-                Directory.CreateDirectory(userFoxLoaderDir);
-                File.WriteAllText(Path.Combine(userFoxLoaderDir, "settings.json"), json);
+                try { Directory.CreateDirectory(userFoxLoaderDir); } catch {}
+                try { File.WriteAllText(Path.Combine(userFoxLoaderDir, "settings.json"), json); } catch {}
 
                 // 3. If running inside project tree, sync to project root as well
                 var projectRootFile = @"D:\Project\Ermiya_Download_Manager\settings.json";
                 if (Directory.Exists(@"D:\Project\Ermiya_Download_Manager") && primaryPath != projectRootFile)
                 {
-                    File.WriteAllText(projectRootFile, json);
+                    try { File.WriteAllText(projectRootFile, json); } catch {}
                 }
             }
             catch (Exception ex)

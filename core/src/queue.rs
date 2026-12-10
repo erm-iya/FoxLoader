@@ -67,6 +67,11 @@ impl QueueEngine {
         states.get(queue_id).map(|s| s.item_ids.clone()).unwrap_or_default()
     }
 
+    pub async fn remove_queue(&self, queue_id: &str) {
+        let mut states = self.states.write().await;
+        states.remove(queue_id);
+    }
+
     pub async fn check_scheduler_and_dispatch<F, Fut, S, FutS>(&self, start_job: F, pause_job: S)
     where
         F: Fn(u64) -> Fut + Send + Sync + 'static,

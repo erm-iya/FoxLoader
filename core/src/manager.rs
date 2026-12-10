@@ -3,6 +3,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use crate::job::DownloadJob;
 use crate::job::http::HttpDownloadJob;
+use crate::job::torrent::TorrentDownloadJob;
 use crate::job::JobStatus;
 use crate::settings::SettingsManager;
 use crate::queue::QueueEngine;
@@ -19,6 +20,8 @@ pub struct DbItem {
     pub file_name: String,
     pub save_path: String,
     pub queue: String,
+    #[serde(default)]
+    pub status_text: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -108,6 +111,20 @@ impl DownloadManager {
         });
     }
 
+    pub async fn normalize_queue_id(&self, input: &str) -> String {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return "main".to_string();
+        }
+        let settings = self.settings_manager.get().await;
+        for q in &settings.queues {
+            if q.id.eq_ignore_ascii_case(trimmed) || q.name.eq_ignore_ascii_case(trimmed) {
+                return q.id.clone();
+            }
+        }
+        trimmed.to_string()
+    }
+
     pub async fn process_queues(&self) {
         let settings = self.settings_manager.get().await;
         for q_cfg in &settings.queues {
@@ -117,29 +134,41 @@ impl DownloadManager {
             let item_ids = self.queue_engine.get_queue_items(&q_cfg.id).await;
             let mut running_count = 0;
             let mut pending_ids = Vec::new();
-            let mut all_finished = true;
+            let mut total_unfinished = 0;
 
             let jobs_guard = self.jobs.read().await;
             for &id in &item_ids {
                 if let Some(job_arc) = jobs_guard.get(&id) {
                     let j = job_arc.read().await;
                     let st = j.get_status().await;
-                    if st.status_text.starts_with("Downloading") {
+                    
+                    if st.status_text == "Completed" {
+                        // Completed items must not block the queue or count toward limits
+                        continue;
+                    }
+
+                    total_unfinished += 1;
+
+                    if st.status_text.starts_with("Downloading") || st.status_text == "Starting..." || st.status_text == "Resuming..." {
                         running_count += 1;
-                        all_finished = false;
-                    } else if st.status_text == "Added to queue" || st.status_text == "Paused (Loaded)" {
+                    } else if st.status_text == "Added to queue" || st.status_text.starts_with("Paused") {
                         pending_ids.push(id);
-                        all_finished = false;
-                    } else if st.status_text != "Completed" {
-                        all_finished = false;
+                    } else {
+                        // Other unfinished/interrupted states
+                        pending_ids.push(id);
                     }
                 }
             }
             drop(jobs_guard);
 
-            // If queue completed and power action specified
-            if all_finished && !item_ids.is_empty() && q_cfg.power_action_on_finish != "None" {
-                QueueEngine::execute_power_action(&q_cfg.power_action_on_finish);
+            // If queue was actively running and all unfinished items are completed
+            if total_unfinished == 0 && !item_ids.is_empty() {
+                if q_cfg.stop_on_empty {
+                    self.queue_engine.set_queue_running(&q_cfg.id, false).await;
+                }
+                if q_cfg.power_action_on_finish != "None" {
+                    QueueEngine::execute_power_action(&q_cfg.power_action_on_finish);
+                }
             }
 
             // Start pending jobs up to max_concurrent limit
@@ -184,24 +213,50 @@ impl DownloadManager {
                 let mut max_id = 0;
                 for item in items {
                     if item.id > max_id { max_id = item.id; }
-                    let job = HttpDownloadJob::new(
-                        item.id,
-                        item.url,
-                        item.file_name,
-                        item.save_path,
-                        item.queue.clone(),
-                        settings.engine.clone(),
-                        settings.speed_limiter.global_speed_limit,
-                    );
-                    job.is_paused.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let mut status = job.status_text.try_write().unwrap();
-                    *status = "Paused (Loaded)".to_string();
-                    drop(status);
+                    let canonical_queue = self.normalize_queue_id(&item.queue).await;
+                    let full_file_path = std::path::Path::new(&item.save_path).join(&item.file_name);
+                    let is_completed = item.status_text == "Completed" || full_file_path.exists();
+
+                    let enum_job = if item.url.starts_with("magnet:?") || item.url.ends_with(".torrent") {
+                        let mut t_job = TorrentDownloadJob::new(
+                            item.id,
+                            item.url,
+                            item.file_name,
+                            item.save_path,
+                            canonical_queue.clone(),
+                        );
+                        if is_completed {
+                            t_job.is_paused.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let mut status = t_job.status_text.try_write().unwrap();
+                            *status = "Completed".to_string();
+                        } else {
+                            t_job.pause().await;
+                        }
+                        DownloadJob::Torrent(t_job)
+                    } else {
+                        let job = HttpDownloadJob::new(
+                            item.id,
+                            item.url,
+                            item.file_name,
+                            item.save_path,
+                            canonical_queue.clone(),
+                            settings.engine.clone(),
+                            settings.speed_limiter.global_speed_limit,
+                        );
+                        job.is_paused.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let mut status = job.status_text.try_write().unwrap();
+                        if is_completed {
+                            *status = "Completed".to_string();
+                        } else {
+                            *status = "Paused (Loaded)".to_string();
+                        }
+                        drop(status);
+                        DownloadJob::Http(job)
+                    };
                     
-                    let enum_job = DownloadJob::Http(job);
                     let arc_job = Arc::new(RwLock::new(enum_job));
                     self.jobs.write().await.insert(item.id, arc_job);
-                    self.queue_engine.add_item_to_queue(&item.queue, item.id).await;
+                    self.queue_engine.add_item_to_queue(&canonical_queue, item.id).await;
                 }
                 *self.last_id.write().await = max_id;
             }
@@ -219,12 +274,69 @@ impl DownloadManager {
                 url: status.url,
                 file_name: status.file_name,
                 save_path: status.save_path,
-                queue: "main".to_string(),
+                queue: status.queue,
+                status_text: status.status_text,
             });
         }
         let json = serde_json::to_string_pretty(&items).unwrap_or_default();
         let db_path = crate::settings::resolve_config_path("database.json");
         let _ = std::fs::write(db_path, json);
+    }
+
+    pub async fn add_download(
+        &self,
+        url: String,
+        file_name: String,
+        save_path: String,
+        start_immediately: bool,
+        queue: String,
+    ) -> u64 {
+        if url.starts_with("magnet:?") || url.ends_with(".torrent") {
+            return self.add_torrent_download(url, file_name, save_path, start_immediately, queue).await;
+        }
+        self.add_http_download(url, file_name, save_path, start_immediately, queue).await
+    }
+
+    pub async fn add_torrent_download(
+        &self,
+        magnet_uri: String,
+        file_name: String,
+        save_path: String,
+        start_immediately: bool,
+        queue: String,
+    ) -> u64 {
+        let mut id_guard = self.last_id.write().await;
+        *id_guard += 1;
+        let id = *id_guard;
+        drop(id_guard);
+
+        let queue_id = self.normalize_queue_id(&queue).await;
+        let mut t_job = TorrentDownloadJob::new(id, magnet_uri, file_name, save_path, queue_id.clone());
+
+        if !start_immediately {
+            t_job.pause().await;
+        }
+
+        let mut job_clone = t_job.clone();
+        let enum_job = DownloadJob::Torrent(t_job);
+        let arc_job = Arc::new(RwLock::new(enum_job));
+        let arc_job_clone = arc_job.clone();
+
+        tokio::spawn(async move {
+            if start_immediately {
+                job_clone.boot().await;
+            }
+            let mut writer = arc_job_clone.write().await;
+            *writer = DownloadJob::Torrent(job_clone);
+        });
+
+        let mut jobs = self.jobs.write().await;
+        jobs.insert(id, arc_job);
+        drop(jobs);
+
+        self.queue_engine.add_item_to_queue(&queue_id, id).await;
+        self.save_db().await;
+        id
     }
 
     pub async fn add_http_download(
@@ -241,7 +353,7 @@ impl DownloadManager {
         drop(id_guard);
 
         let settings = self.settings_manager.get().await;
-        let queue_id = if queue.is_empty() { "main".to_string() } else { queue };
+        let queue_id = self.normalize_queue_id(&queue).await;
         
         let job = HttpDownloadJob::new(
             id,
@@ -308,6 +420,61 @@ impl DownloadManager {
         drop(jobs);
         self.queue_engine.remove_item(id).await;
         self.save_db().await;
+    }
+
+    pub async fn move_job_to_queue(&self, id: u64, queue_id: &str) {
+        let canonical_queue = self.normalize_queue_id(queue_id).await;
+        let jobs = self.jobs.read().await;
+        if let Some(arc_job) = jobs.get(&id) {
+            let mut job = arc_job.write().await;
+            job.set_queue(canonical_queue.clone()).await;
+        }
+        drop(jobs);
+        self.queue_engine.remove_item(id).await;
+        self.queue_engine.add_item_to_queue(&canonical_queue, id).await;
+        self.save_db().await;
+    }
+
+    pub async fn start_queue(&self, queue_id: &str) {
+        let canonical_queue = self.normalize_queue_id(queue_id).await;
+        self.queue_engine.set_queue_running(&canonical_queue, true).await;
+        self.process_queues().await;
+    }
+
+    pub async fn stop_queue(&self, queue_id: &str) {
+        let canonical_queue = self.normalize_queue_id(queue_id).await;
+        self.queue_engine.set_queue_running(&canonical_queue, false).await;
+        let item_ids = self.queue_engine.get_queue_items(&canonical_queue).await;
+        for id in item_ids {
+            let jobs_guard = self.jobs.read().await;
+            if let Some(job_arc) = jobs_guard.get(&id) {
+                let j = job_arc.read().await;
+                let st = j.get_status().await;
+                if st.status_text.starts_with("Downloading") {
+                    drop(j);
+                    drop(jobs_guard);
+                    self.pause_job(id).await;
+                }
+            }
+        }
+    }
+
+    pub async fn empty_queue(&self, queue_id: &str) {
+        let canonical_queue = self.normalize_queue_id(queue_id).await;
+        let item_ids = self.queue_engine.get_queue_items(&canonical_queue).await;
+        for id in item_ids {
+            let jobs_guard = self.jobs.read().await;
+            if let Some(job_arc) = jobs_guard.get(&id) {
+                let mut j = job_arc.write().await;
+                j.set_queue(String::new()).await;
+            }
+        }
+        self.queue_engine.reorder_queue(&canonical_queue, Vec::new()).await;
+        self.save_db().await;
+    }
+
+    pub async fn remove_queue(&self, queue_id: &str) {
+        self.queue_engine.remove_queue(queue_id).await;
     }
 
     pub async fn get_all_status(&self) -> Vec<JobStatus> {

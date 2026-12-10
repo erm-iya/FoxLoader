@@ -1,21 +1,21 @@
 {
   "engine": {
-    "default_save_path": "C:\\Users\\Ermiya\\Downloads\\FoxLoader",
+    "default_save_path": "C:\\Users\\Coder\\Downloads\\EDM",
     "incomplete_extension": true,
-    "default_threads": 16,
+    "default_threads": 32,
     "dynamic_parts": true,
     "min_part_size": 102400,
     "use_server_last_modified": true,
-    "auto_retry_count": 3,
+    "auto_retry_count": 10,
     "auto_retry_interval_secs": 2,
-    "ignore_ssl_certificates": false,
-    "custom_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 FoxLoader/1.0",
+    "ignore_ssl_certificates": true,
+    "custom_user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 EDM/1.0",
     "track_deleted_files": true,
     "delete_file_on_cancel": false
   },
   "speed_limiter": {
-    "enabled": false,
-    "global_speed_limit": 0
+    "enabled": true,
+    "global_speed_limit": 1024000
   },
   "network": {
     "proxy_mode": "Direct",
@@ -29,23 +29,14 @@
     "doh_provider": "Cloudflare",
     "doh_url": "https://cloudflare-dns.com/dns-query"
   },
-  "per_host_settings": [
-    {
-      "host": "luximo.ir",
-      "username": "coder",
-      "password": null,
-      "user_agent": null,
-      "threads": 2,
-      "speed_limit": null
-    }
-  ],
+  "per_host_settings": [],
   "queues": [
     {
       "id": "main",
       "name": "Main Queue",
       "max_concurrent": 3,
       "stop_on_empty": true,
-      "scheduler_enabled": false,
+      "scheduler_enabled": true,
       "start_time": "02:00",
       "stop_time": "07:00",
       "active_days": [
@@ -148,7 +139,7 @@
   "file_types": "3GP 7Z AAC ACE AI AIF ARJ ASF AVI BIN BZ2 DMG DOC DOCX EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PPT PPTX PSD QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF TS TXT WAV WMA WMV XLS XLSX Z ZIP",
   "whitelist_domains": "",
   "ui": {
-    "theme": "Dark",
+    "theme": "System Settings",
     "show_icon_labels": true,
     "notification_sounds": true,
     "speed_unit": "Bytes",

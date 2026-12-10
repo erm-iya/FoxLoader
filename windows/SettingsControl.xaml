@@ -282,11 +282,15 @@
 
                             <NumberBox x:Name="QueueMaxConcurrentBox" Header="Max Concurrent Downloads (1 to 32)" Value="3" Minimum="1" Maximum="32"/>
                             <ToggleSwitch x:Name="QueueStopEmptyToggle" Header="Stop Queue when all downloads complete" IsOn="True"/>
-                            <ToggleSwitch x:Name="QueueSchedulerToggle" Header="Enable Scheduler for this Queue" IsOn="False"/>
 
-                            <StackPanel Orientation="Horizontal" Spacing="24">
-                                <TimePicker x:Name="QueueStartTimePicker" Header="Auto-Start Time"/>
-                                <TimePicker x:Name="QueueStopTimePicker" Header="Auto-Stop Time"/>
+                            <StackPanel Spacing="12" Margin="0,4,0,0">
+                                <ToggleSwitch x:Name="QueueAutoStartToggle" Header="Enable Auto-Start Schedule" IsOn="False" Toggled="QueueAutoStartToggle_Toggled"/>
+                                <TimePicker x:Name="QueueStartTimePicker" Header="Auto-Start Time" HorizontalAlignment="Left"/>
+                            </StackPanel>
+
+                            <StackPanel Spacing="12" Margin="0,4,0,0">
+                                <ToggleSwitch x:Name="QueueAutoStopToggle" Header="Enable Auto-Stop Schedule" IsOn="False" Toggled="QueueAutoStopToggle_Toggled"/>
+                                <TimePicker x:Name="QueueStopTimePicker" Header="Auto-Stop Time" HorizontalAlignment="Left"/>
                             </StackPanel>
 
                             <StackPanel Spacing="6">

@@ -193,11 +193,16 @@ namespace ErmiyaDesktop
                     _onOpen?.Invoke();
                     return IntPtr.Zero;
                 }
-                else if (msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU)
+                else if (msg == WM_RBUTTONUP)
                 {
                     ShowContextMenu();
                     return IntPtr.Zero;
                 }
+            }
+            else if (uMsg == WM_CONTEXTMENU)
+            {
+                ShowContextMenu();
+                return IntPtr.Zero;
             }
 
             return DefSubclassProc(hWnd, uMsg, wParam, lParam);

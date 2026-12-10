@@ -407,8 +407,10 @@ namespace ErmiyaDesktop
 
             QueueMaxConcurrentBox.Value = q.MaxConcurrent > 0 ? q.MaxConcurrent : 3;
             QueueStopEmptyToggle.IsOn = q.StopOnEmpty;
-            QueueSchedulerToggle.IsOn = q.SchedulerEnabled;
 
+            bool hasStart = !string.IsNullOrEmpty(q.StartTime);
+            QueueAutoStartToggle.IsOn = hasStart;
+            QueueStartTimePicker.IsEnabled = hasStart;
             if (TimeSpan.TryParse(q.StartTime, out var startTime))
             {
                 QueueStartTimePicker.Time = startTime;
@@ -418,6 +420,9 @@ namespace ErmiyaDesktop
                 QueueStartTimePicker.Time = new TimeSpan(2, 0, 0);
             }
 
+            bool hasStop = !string.IsNullOrEmpty(q.StopTime);
+            QueueAutoStopToggle.IsOn = hasStop;
+            QueueStopTimePicker.IsEnabled = hasStop;
             if (TimeSpan.TryParse(q.StopTime, out var stopTime))
             {
                 QueueStopTimePicker.Time = stopTime;
@@ -436,6 +441,22 @@ namespace ErmiyaDesktop
             };
         }
 
+        private void QueueAutoStartToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (QueueStartTimePicker != null)
+            {
+                QueueStartTimePicker.IsEnabled = QueueAutoStartToggle.IsOn;
+            }
+        }
+
+        private void QueueAutoStopToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (QueueStopTimePicker != null)
+            {
+                QueueStopTimePicker.IsEnabled = QueueAutoStopToggle.IsOn;
+            }
+        }
+
         private void SaveCurrentQueueFields()
         {
             var q = _currentSettings.Queues.FirstOrDefault(x => x.Id == _activeQueueId);
@@ -447,9 +468,9 @@ namespace ErmiyaDesktop
 
             q.MaxConcurrent = (uint)Math.Max(1, QueueMaxConcurrentBox.Value);
             q.StopOnEmpty = QueueStopEmptyToggle.IsOn;
-            q.SchedulerEnabled = QueueSchedulerToggle.IsOn;
-            q.StartTime = QueueStartTimePicker.Time.ToString(@"hh\:mm");
-            q.StopTime = QueueStopTimePicker.Time.ToString(@"hh\:mm");
+            q.SchedulerEnabled = QueueAutoStartToggle.IsOn || QueueAutoStopToggle.IsOn;
+            q.StartTime = QueueAutoStartToggle.IsOn ? QueueStartTimePicker.Time.ToString(@"hh\:mm") : null;
+            q.StopTime = QueueAutoStopToggle.IsOn ? QueueStopTimePicker.Time.ToString(@"hh\:mm") : null;
             q.PowerActionOnFinish = PowerActionComboBox.SelectedIndex switch
             {
                 1 => "Shutdown",
@@ -1037,6 +1058,9 @@ namespace ErmiyaDesktop
 
             SaveNotification.IsOpen = true;
             Saved?.Invoke(this, EventArgs.Empty);
+
+            // Close settings and navigate back to the downloads view
+            CloseRequested?.Invoke(this, EventArgs.Empty);
         }
 
         private async System.Threading.Tasks.Task<bool> SyncSettingsToCoreAsync()

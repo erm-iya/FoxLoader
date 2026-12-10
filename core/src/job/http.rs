@@ -22,7 +22,7 @@ pub struct HttpDownloadJob {
     pub url: String,
     pub file_name: String,
     pub save_path: String,
-    pub queue_name: String,
+    pub queue_name: Arc<RwLock<String>>,
     pub parts: Arc<RwLock<Vec<RangedPart>>>,
     pub total_size: Option<u64>,
     pub etag: Option<String>,
@@ -59,7 +59,7 @@ impl HttpDownloadJob {
             url,
             file_name,
             save_path,
-            queue_name,
+            queue_name: Arc::new(RwLock::new(queue_name)),
             parts: Arc::new(RwLock::new(Vec::new())),
             total_size: None,
             etag: None,
@@ -73,13 +73,46 @@ impl HttpDownloadJob {
         }
     }
 
+    /// Emulates modern browser request headers to bypass CDN bot protection (Cloudflare, Akamai)
+    /// and avoid 403 Forbidden responses. Inspired by Mister Download Manager.
+    pub fn build_browser_request(&self, method: Method) -> reqwest::RequestBuilder {
+        let ua = if !self.engine_settings.custom_user_agent.is_empty() {
+            &self.engine_settings.custom_user_agent
+        } else {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        };
+
+        self.client
+            .request(method, &self.url)
+            .header(header::USER_AGENT, ua)
+            .header(header::ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
+            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9,fa;q=0.8")
+            .header("sec-ch-ua", "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"")
+            .header("sec-ch-ua-mobile", "?0")
+            .header("sec-ch-ua-platform", "\"Windows\"")
+            .header("sec-fetch-dest", "empty")
+            .header("sec-fetch-mode", "cors")
+            .header("sec-fetch-site", "cross-site")
+    }
+
     pub async fn fetch_info_and_validate(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let req = self.client
-            .request(Method::HEAD, &self.url)
+        // 1. Try HEAD probe with Range bytes=0-255 first
+        let head_req = self.build_browser_request(Method::HEAD)
             .header(header::RANGE, "bytes=0-255")
             .build()?;
 
-        let res = self.client.execute(req).await?;
+        let head_res = self.client.execute(head_req).await;
+
+        // 2. Fallback to GET bytes=0-255 if HEAD is rejected by server (403 Forbidden or 405 Method Not Allowed)
+        let res = match head_res {
+            Ok(r) if r.status().is_success() => r,
+            _ => {
+                let get_req = self.build_browser_request(Method::GET)
+                    .header(header::RANGE, "bytes=0-255")
+                    .build()?;
+                self.client.execute(get_req).await?
+            }
+        };
         let status = res.status();
 
         if status.is_success() {
@@ -226,6 +259,7 @@ impl HttpDownloadJob {
         let dynamic_split = self.engine_settings.dynamic_parts;
         let min_part_size = self.engine_settings.min_part_size;
         let speed_lim = self.speed_limit;
+        let custom_ua = self.engine_settings.custom_user_agent.clone();
 
         for _ in 0..workers {
             let p_arc = parts_arc.clone();
@@ -233,6 +267,7 @@ impl HttpDownloadJob {
             let u = url.clone();
             let f_arc = file.clone();
             let p_paused_worker = p_paused.clone();
+            let ua_str = custom_ua.clone();
 
             handles.push(tokio::spawn(async move {
                 let mut retry_count = 0;
@@ -317,7 +352,24 @@ impl HttpDownloadJob {
                         format!("bytes={}-", from)
                     };
 
-                    let req = match c.get(&u).header(header::RANGE, range_header).build() {
+                    let ua = if !ua_str.is_empty() {
+                        &ua_str
+                    } else {
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    };
+
+                    let req = match c.get(&u)
+                        .header(header::RANGE, range_header)
+                        .header(header::USER_AGENT, ua)
+                        .header(header::ACCEPT, "*/*")
+                        .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9,fa;q=0.8")
+                        .header("sec-ch-ua", "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"")
+                        .header("sec-ch-ua-mobile", "?0")
+                        .header("sec-ch-ua-platform", "\"Windows\"")
+                        .header("sec-fetch-dest", "empty")
+                        .header("sec-fetch-mode", "cors")
+                        .header("sec-fetch-site", "cross-site")
+                        .build() {
                         Ok(r) => r,
                         Err(_) => {
                             let mut p_lock = p_arc.write().await;
@@ -465,6 +517,7 @@ impl HttpDownloadJob {
             url: self.url.clone(),
             file_name: self.file_name.clone(),
             save_path: self.save_path.clone(),
+            queue: self.queue_name.read().await.clone(),
             total_size: self.total_size,
             downloaded,
             status_text,

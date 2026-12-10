@@ -146,12 +146,38 @@ document.addEventListener("DOMContentLoaded", async () => {
     "snifferEnabled",
     "excludedDomains",
     "extensionLang",
-    "corePort"
+    "corePort",
+    "apiKey"
   ]);
 
   currentLang = storage.extensionLang || "en";
   FoxLoaderCorePort = storage.corePort || 2764;
   FoxLoader_CORE_URL = `http://127.0.0.1:${FoxLoaderCorePort}`;
+
+  async function getAuthHeaders(extra = {}) {
+    const st = await chrome.storage.local.get(["apiKey"]);
+    const h = { "Content-Type": "application/json", ...extra };
+    if (st && st.apiKey) {
+      h["X-API-Key"] = st.apiKey;
+      h["Authorization"] = `Bearer ${st.apiKey}`;
+    }
+    return h;
+  }
+
+  const apiKeyInput = document.getElementById("apiKeyInput");
+  const saveApiKeyBtn = document.getElementById("saveApiKeyBtn");
+  if (apiKeyInput) {
+    apiKeyInput.value = storage.apiKey || "";
+  }
+  if (saveApiKeyBtn && apiKeyInput) {
+    saveApiKeyBtn.addEventListener("click", async () => {
+      const keyVal = apiKeyInput.value.trim();
+      await chrome.storage.local.set({ apiKey: keyVal });
+      saveApiKeyBtn.textContent = "Saved!";
+      setTimeout(() => { saveApiKeyBtn.textContent = "Save"; }, 1500);
+      checkFoxLoaderStatus();
+    });
+  }
   const portDisplay = document.getElementById("portDisplay");
   if (portDisplay) {
     portDisplay.textContent = `Port: ${FoxLoaderCorePort}`;
@@ -304,7 +330,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     statusPill.querySelector(".status-text").textContent = t.connecting;
 
     try {
-      const response = await fetch(`${FoxLoader_CORE_URL}/status`, { method: "GET" });
+      const authHeaders = await getAuthHeaders();
+      const response = await fetch(`${FoxLoader_CORE_URL}/status`, { method: "GET", headers: authHeaders });
       if (response.ok) {
         const jobs = await response.json();
         statusPill.className = "status-pill online";
@@ -391,9 +418,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   async function downloadSingleMedia(item) {
     try {
+      const authHeaders = await getAuthHeaders();
       await fetch(`${FoxLoader_CORE_URL}/add_interactive`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({
           url: item.url,
           file_name: item.title ? `${item.title}.${item.ext || "mp4"}` : "video.mp4"
@@ -416,9 +444,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     }));
 
     try {
+      const authHeaders = await getAuthHeaders();
       await fetch(`${FoxLoader_CORE_URL}/batch_add`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ items: batch })
       });
       window.close();
@@ -472,9 +501,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         fileName = decodeURIComponent(fileName.split("?")[0]);
       } catch {}
 
+      const authHeaders = await getAuthHeaders();
       const res = await fetch(`${FoxLoader_CORE_URL}/add_interactive`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ url, file_name: fileName })
       });
 
@@ -502,7 +532,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   openDesktopBtn.addEventListener("click", async () => {
     try {
-      await fetch(`${FoxLoader_CORE_URL}/status`);
+      const authHeaders = await getAuthHeaders();
+      await fetch(`${FoxLoader_CORE_URL}/status`, { headers: authHeaders });
     } catch {}
   });
 

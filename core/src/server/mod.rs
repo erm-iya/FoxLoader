@@ -49,6 +49,17 @@ pub struct QueueReorderReq {
     pub item_ids: Vec<u64>,
 }
 
+#[derive(Deserialize)]
+pub struct QueueMoveReq {
+    pub item_id: u64,
+    pub queue: String,
+}
+
+#[derive(Deserialize)]
+pub struct QueueActionPayload {
+    pub queue_id: String,
+}
+
 #[derive(Serialize)]
 pub struct AddDownloadRes {
     pub id: u64,
@@ -91,7 +102,7 @@ async fn security_headers_middleware(req: Request, next: Next) -> Result<Respons
             }
         }
         res_headers.insert("Access-Control-Allow-Methods", HeaderValue::from_static("GET, POST, OPTIONS"));
-        res_headers.insert("Access-Control-Allow-Headers", HeaderValue::from_static("Content-Type, Authorization, X-Requested-With"));
+        res_headers.insert("Access-Control-Allow-Headers", HeaderValue::from_static("Content-Type, Authorization, X-Requested-With, X-API-Key"));
         res_headers.insert("Access-Control-Allow-Private-Network", HeaderValue::from_static("true"));
         return Ok(response);
     }
@@ -105,10 +116,53 @@ async fn security_headers_middleware(req: Request, next: Next) -> Result<Respons
         }
     }
     response.headers_mut().insert("Access-Control-Allow-Methods", HeaderValue::from_static("GET, POST, OPTIONS"));
-    response.headers_mut().insert("Access-Control-Allow-Headers", HeaderValue::from_static("Content-Type, Authorization, X-Requested-With"));
+    response.headers_mut().insert("Access-Control-Allow-Headers", HeaderValue::from_static("Content-Type, Authorization, X-Requested-With, X-API-Key"));
     response.headers_mut().insert("Access-Control-Allow-Private-Network", HeaderValue::from_static("true"));
 
     Ok(response)
+}
+
+/// Enforces API Key verification for browser extension requests when enabled in settings
+async fn api_key_middleware(
+    State(manager): State<DownloadManager>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    if req.method() == Method::OPTIONS {
+        return Ok(next.run(req).await);
+    }
+
+    let settings = manager.settings_manager.get().await;
+    if settings.api_key_enabled && !settings.api_key.trim().is_empty() {
+        let expected_key = settings.api_key.trim();
+        let origin = req.headers().get("origin").and_then(|h| h.to_str().ok());
+        let is_extension = origin.map(|o| {
+            o.starts_with("chrome-extension://")
+                || o.starts_with("moz-extension://")
+                || o.starts_with("extension://")
+        }).unwrap_or(false);
+
+        let mut key_valid = false;
+        if let Some(val) = req.headers().get("x-api-key").and_then(|h| h.to_str().ok()) {
+            if val == expected_key {
+                key_valid = true;
+            }
+        }
+        if !key_valid {
+            if let Some(val) = req.headers().get("authorization").and_then(|h| h.to_str().ok()) {
+                let token = val.strip_prefix("Bearer ").unwrap_or(val).trim();
+                if token == expected_key {
+                    key_valid = true;
+                }
+            }
+        }
+
+        if is_extension && !key_valid {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    Ok(next.run(req).await)
 }
 
 fn create_reuse_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
@@ -117,7 +171,7 @@ fn create_reuse_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpLis
         socket2::Type::STREAM,
         Some(socket2::Protocol::TCP),
     )?;
-    let _ = socket.set_reuse_address(true);
+    // DO NOT use SO_REUSEADDR on Windows TCP Listeners, it breaks the TCP stack
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     socket.listen(1024)?;
@@ -144,10 +198,16 @@ pub async fn start_server(manager: DownloadManager) {
         .route("/settings", get(get_settings_handler).post(update_settings_handler))
         .route("/queues", get(get_queues_handler))
         .route("/queue_toggle", post(queue_toggle_handler))
+        .route("/queue_start", post(queue_start_handler))
+        .route("/queue_stop", post(queue_stop_handler))
+        .route("/queue_empty", post(queue_empty_handler))
         .route("/queue_reorder", post(queue_reorder_handler))
+        .route("/queue_move", post(queue_move_handler))
         .route("/verify_checksum", post(verify_checksum_handler))
         .route("/export_json", get(export_json_handler))
         .route("/import_json", post(import_json_handler))
+        .route("/extract", post(extract_handler))
+        .layer(middleware::from_fn_with_state(manager.clone(), api_key_middleware))
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(manager.clone());
 
@@ -181,7 +241,7 @@ async fn add_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<AddDownloadReq>,
 ) -> Json<AddDownloadRes> {
-    let id = manager.add_http_download(
+    let id = manager.add_download(
         payload.url,
         payload.file_name,
         payload.save_path,
@@ -197,7 +257,7 @@ async fn batch_add_handler(
 ) -> Json<Vec<u64>> {
     let mut ids = Vec::new();
     for item in payload.items {
-        let id = manager.add_http_download(
+        let id = manager.add_download(
             item.url,
             item.file_name,
             item.save_path,
@@ -314,11 +374,44 @@ async fn queue_toggle_handler(
     "OK"
 }
 
+async fn queue_start_handler(
+    State(manager): State<DownloadManager>,
+    Json(payload): Json<QueueActionPayload>,
+) -> &'static str {
+    manager.start_queue(&payload.queue_id).await;
+    "OK"
+}
+
+async fn queue_stop_handler(
+    State(manager): State<DownloadManager>,
+    Json(payload): Json<QueueActionPayload>,
+) -> &'static str {
+    manager.stop_queue(&payload.queue_id).await;
+    "OK"
+}
+
+async fn queue_empty_handler(
+    State(manager): State<DownloadManager>,
+    Json(payload): Json<QueueActionPayload>,
+) -> &'static str {
+    manager.empty_queue(&payload.queue_id).await;
+    "OK"
+}
+
 async fn queue_reorder_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<QueueReorderReq>,
 ) -> &'static str {
-    manager.queue_engine.reorder_queue(&payload.queue_id, payload.item_ids).await;
+    let canonical = manager.normalize_queue_id(&payload.queue_id).await;
+    manager.queue_engine.reorder_queue(&canonical, payload.item_ids).await;
+    "OK"
+}
+
+async fn queue_move_handler(
+    State(manager): State<DownloadManager>,
+    Json(payload): Json<QueueMoveReq>,
+) -> &'static str {
+    manager.move_job_to_queue(payload.item_id, &payload.queue).await;
     "OK"
 }
 
@@ -350,7 +443,7 @@ async fn import_json_handler(
     Json(items): Json<Vec<DbItem>>,
 ) -> &'static str {
     for item in items {
-        manager.add_http_download(
+        manager.add_download(
             item.url,
             item.file_name,
             item.save_path,
@@ -359,4 +452,25 @@ async fn import_json_handler(
         ).await;
     }
     "OK"
+}
+
+#[derive(Deserialize)]
+pub struct ExtractReq {
+    pub file_path: String,
+    pub output_folder: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ExtractRes {
+    pub success: bool,
+    pub message: String,
+}
+
+async fn extract_handler(
+    Json(payload): Json<ExtractReq>,
+) -> Json<ExtractRes> {
+    match crate::extract::auto_extract_archive(&payload.file_path, payload.output_folder.as_deref()).await {
+        Ok(msg) => Json(ExtractRes { success: true, message: msg }),
+        Err(err) => Json(ExtractRes { success: false, message: err }),
+    }
 }
