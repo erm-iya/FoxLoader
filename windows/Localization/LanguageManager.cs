@@ -16,30 +16,62 @@ namespace ErmiyaDesktop.Localization
         private Dictionary<string, string> _strings = new();
         private Dictionary<string, string> _fallbackStrings = new();
         private string _currentLanguage = "en";
+        private string _savedLanguage = "en";
 
         public string CurrentLanguage => _currentLanguage;
+        public string SavedLanguage => _savedLanguage;
 
-        public FlowDirection CurrentFlowDirection => 
+        public FlowDirection CurrentFlowDirection =>
             (_currentLanguage == "fa" || _currentLanguage == "ku") ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
 
         private LanguageManager()
         {
             LoadFallbackEnglish();
-            string savedLang = LoadSavedLanguagePreference();
-            SetLanguage(savedLang, notify: false);
+            _savedLanguage = LoadSavedLanguagePreference();
+            _currentLanguage = _savedLanguage;
+            LoadLanguageStrings(_currentLanguage);
+        }
+
+        /// <summary>
+        /// Previews a language in memory without writing language.cfg (S04).
+        /// </summary>
+        public void PreviewLanguage(string langCode, bool notify = true)
+        {
+            if (string.IsNullOrWhiteSpace(langCode)) langCode = "en";
+            _currentLanguage = langCode.ToLowerInvariant();
+            LoadLanguageStrings(_currentLanguage);
+            if (notify)
+            {
+                LanguageChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
+        /// <summary>
+        /// Applies and persists the language to language.cfg (S04).
+        /// </summary>
+        public void CommitLanguage(string langCode, bool notify = true)
+        {
+            if (string.IsNullOrWhiteSpace(langCode)) langCode = "en";
+            _currentLanguage = langCode.ToLowerInvariant();
+            _savedLanguage = _currentLanguage;
+            LoadLanguageStrings(_currentLanguage);
+            SaveLanguagePreference(_currentLanguage);
+            if (notify)
+            {
+                LanguageChanged?.Invoke(this, EventArgs.Empty);
+            }
         }
 
         public void SetLanguage(string langCode, bool notify = true)
         {
-            if (string.IsNullOrWhiteSpace(langCode)) langCode = "en";
-            _currentLanguage = langCode.ToLowerInvariant();
+            CommitLanguage(langCode, notify);
+        }
 
-            LoadLanguageStrings(_currentLanguage);
-            SaveLanguagePreference(_currentLanguage);
-
-            if (notify)
+        public void RevertLanguage()
+        {
+            if (_currentLanguage != _savedLanguage)
             {
-                LanguageChanged?.Invoke(this, EventArgs.Empty);
+                PreviewLanguage(_savedLanguage, notify: true);
             }
         }
 
@@ -103,11 +135,11 @@ namespace ErmiyaDesktop.Localization
         {
             try
             {
-                string configPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".FoxLoader", "language.cfg");
+                string configPath = Path.Combine(SettingsStorage.ProfileDirectory, "language.cfg");
                 if (File.Exists(configPath))
                 {
                     string lang = File.ReadAllText(configPath).Trim();
-                    if (!string.IsNullOrEmpty(lang)) return lang;
+                    if (!string.IsNullOrEmpty(lang)) return lang.ToLowerInvariant();
                 }
             }
             catch { }
@@ -118,7 +150,7 @@ namespace ErmiyaDesktop.Localization
         {
             try
             {
-                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".FoxLoader");
+                string dir = SettingsStorage.ProfileDirectory;
                 Directory.CreateDirectory(dir);
                 File.WriteAllText(Path.Combine(dir, "language.cfg"), lang);
             }

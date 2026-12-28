@@ -1,14 +1,16 @@
 using System;
 using System.IO;
+using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 
 namespace ErmiyaDesktop;
 
 /// <summary>
-/// The application window. This hosts a Frame that displays pages.
-/// Handles system tray persistence, taskbar icon binding, and window lifecycle.
+/// The application window. Hosts MainPage and manages tray persistence and lifecycle.
 /// </summary>
 public sealed partial class MainWindow : Window
 {
@@ -20,8 +22,6 @@ public sealed partial class MainWindow : Window
     private const uint LR_LOADFROMFILE = 0x00000010;
 
     private const int SW_RESTORE = 9;
-    private const int SW_SHOW = 5;
-    private const int SW_HIDE = 0;
 
     [DllImport("shell32.dll", SetLastError = true)]
     private static extern void SetCurrentProcessExplicitAppUserModelID([MarshalAs(UnmanagedType.LPWStr)] string AppID);
@@ -42,6 +42,7 @@ public sealed partial class MainWindow : Window
     private static extern bool BringWindowToTop(IntPtr hWnd);
 
     private readonly IntPtr _hwnd;
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(3) };
     private TrayManager? _trayManager;
     private bool _isExplicitExit = false;
 
@@ -51,7 +52,6 @@ public sealed partial class MainWindow : Window
 
         _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
 
-        // Bind explicit AppUserModelID so Windows Taskbar associates process with FoxLoader
         try
         {
             SetCurrentProcessExplicitAppUserModelID("FoxLoader.App");
@@ -65,16 +65,9 @@ public sealed partial class MainWindow : Window
         SetupTray();
 
         AppWindow.Closing += AppWindow_Closing;
+        AppWindow.Changed += AppWindow_Changed;
 
-        // Navigate the root frame to the main page on startup.
         RootFrame.Navigate(typeof(MainPage));
-
-        // Apply saved theme preference once content tree is active
-        try
-        {
-            ThemeManager.Initialize();
-        }
-        catch { }
     }
 
     private void SetupIcons()
@@ -87,25 +80,15 @@ public sealed partial class MainWindow : Window
 
         if (File.Exists(iconPath))
         {
-            try
-            {
-                AppWindow.SetIcon(iconPath);
-            }
-            catch { }
+            try { AppWindow.SetIcon(iconPath); } catch { }
 
             try
             {
                 IntPtr hIconBig = LoadImage(IntPtr.Zero, iconPath, IMAGE_ICON, 32, 32, LR_LOADFROMFILE);
                 IntPtr hIconSmall = LoadImage(IntPtr.Zero, iconPath, IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
 
-                if (hIconBig != IntPtr.Zero)
-                {
-                    SendMessage(_hwnd, WM_SETICON, (IntPtr)ICON_BIG, hIconBig);
-                }
-                if (hIconSmall != IntPtr.Zero)
-                {
-                    SendMessage(_hwnd, WM_SETICON, (IntPtr)ICON_SMALL, hIconSmall);
-                }
+                if (hIconBig != IntPtr.Zero) SendMessage(_hwnd, WM_SETICON, (IntPtr)ICON_BIG, hIconBig);
+                if (hIconSmall != IntPtr.Zero) SendMessage(_hwnd, WM_SETICON, (IntPtr)ICON_SMALL, hIconSmall);
             }
             catch { }
         }
@@ -145,30 +128,57 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    public void ToggleSpeedLimiter()
+    public async void ToggleSpeedLimiter()
     {
         try
         {
             var settings = SettingsStorage.LoadFromDisk();
-            if (settings.SpeedLimiter == null) settings.SpeedLimiter = new();
+            settings.SpeedLimiter ??= new();
             settings.SpeedLimiter.Enabled = !settings.SpeedLimiter.Enabled;
             SettingsStorage.SaveToDisk(settings);
+
+            var content = new StringContent(JsonSerializer.Serialize(settings), Encoding.UTF8, "application/json");
+            await _http.PostAsync($"{FoxLoaderConfig.BaseUrl}/settings", content);
         }
         catch { }
     }
 
+    private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
+    {
+        if (!args.DidPresenterChange || _isExplicitExit) return;
+        if (_trayManager == null || !_trayManager.IsCreated) return;
+
+        if (sender.Presenter is OverlappedPresenter presenter && presenter.State == OverlappedPresenterState.Minimized)
+        {
+            bool minimizeToTray = false;
+            try
+            {
+                minimizeToTray = SettingsStorage.LoadFromDisk()?.Ui?.MinimizeToTray ?? true;
+            }
+            catch { }
+
+            if (minimizeToTray)
+            {
+                AppWindow.Hide();
+            }
+        }
+    }
+
     private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        if (_isExplicitExit)
+        if (_isExplicitExit) return;
+
+        // Never hide the window if the tray icon failed to register, otherwise the app becomes unreachable (S07).
+        if (_trayManager == null || !_trayManager.IsCreated)
         {
+            CleanupBeforeNaturalClose();
             return;
         }
 
         bool closeToTray = true;
         try
         {
-            var settings = SettingsStorage.LoadFromDisk();
-            closeToTray = settings?.Ui?.CloseToTray ?? true;
+            closeToTray = SettingsStorage.LoadFromDisk()?.Ui?.CloseToTray ?? true;
         }
         catch { }
 
@@ -179,20 +189,11 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            ExitApplication();
+            CleanupBeforeNaturalClose();
         }
     }
 
-    public void RestoreAndActivate()
-    {
-        AppWindow.Show();
-        ShowWindow(_hwnd, SW_RESTORE);
-        BringWindowToTop(_hwnd);
-        SetForegroundWindow(_hwnd);
-        this.Activate();
-    }
-
-    public void ExitApplication()
+    private void CleanupBeforeNaturalClose()
     {
         _isExplicitExit = true;
 
@@ -207,13 +208,25 @@ public sealed partial class MainWindow : Window
             app.StopCoreProcess();
         }
 
-        try
+        // Defer Application.Exit until after WM_CLOSE/AppWindow.Closing unwinds to avoid WinUI 3 AV.
+        DispatcherQueue.TryEnqueue(() =>
         {
-            AppWindow.Destroy();
-        }
-        catch
-        {
-            this.Close();
-        }
+            try { Application.Current?.Exit(); } catch { }
+        });
+    }
+
+    public void RestoreAndActivate()
+    {
+        AppWindow.Show();
+        ShowWindow(_hwnd, SW_RESTORE);
+        BringWindowToTop(_hwnd);
+        SetForegroundWindow(_hwnd);
+        this.Activate();
+    }
+
+    public void ExitApplication()
+    {
+        CleanupBeforeNaturalClose();
+        try { this.Close(); } catch { }
     }
 }

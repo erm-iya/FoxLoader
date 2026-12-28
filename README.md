@@ -36,6 +36,7 @@
 - **📦 Multi-Part Archive Discovery**: Automatically scans servers for companion parts (`.part1.rar`, `.part2.rar`) and imports them in 1 click.
 - **🎬 Media & Video Sniffer**: Detects HTML5 streaming video/audio on web pages and provides a 1-click download floating widget.
 - **📋 Batch Link Grabber**: Advanced URL filtering, extension categorization, wildcard ranges (`001` to `100`), and queue routing.
+- **Download links**: The browser popup lists likely files from the current page, including links added while scrolling. Search by filename or site and choose **Send** to review one file in the running desktop app. The badge counts unique links and media together.
 - **⏱️ Queue Scheduler & Power Actions**: Schedule queues with start/stop timers, bandwidth quotas, and auto-shutdown/sleep triggers.
 - **🔒 Security & Integrity**: Integrated MD5 and SHA-256 checksum verification, path traversal protection, and DNS rebinding shields.
 
@@ -46,9 +47,15 @@
 Download the latest pre-compiled bundle from the [Releases](https://github.com/erm-iya/FoxLoader/releases) page:
 
 1. Extract `FoxLoader_v1.0_Windows_x64.zip`.
-2. Run `ErmiyaDesktop.exe`.
-3. (Optional) Run `register_browser_integration.bat` to register Chrome, Edge, and Brave browser interception.
-4. Load the `extension/` folder in Chrome / Edge via `chrome://extensions` (Developer Mode > Load unpacked).
+2. Run `FoxLoader_Setup_v1.0.exe` to install FoxLoader (or run `ErmiyaDesktop.exe` from the installed folder).
+3. (Optional) Set your extension ID in `native_host_manifest.json` (`allowed_origins`), then run `register_browser_integration.bat` to register Chrome, Edge, and Brave Native Messaging.
+4. Load the `extension/` folder in Chrome / Edge via `chrome://extensions` (Developer Mode > Load unpacked). For Firefox, copy `manifest.firefox.json` over `manifest.json` when loading the add-on.
+
+### Automatic link detection (extension 1.3.0)
+
+After reloading the unpacked extension, refresh open web pages. The **Download links** switch is on by default and works independently of **Intercept Downloads** and **Media & Video Sniffer**. **Exclude Site** suppresses automatic detection on that site and its subdomains. The list stays in the tab; detection makes no requests to file servers. **Send** forwards only the selected URL and suggested filename to the configured local core. A receipt confirms delivery to the core; review the destination in FoxLoader before starting the download.
+
+Detection uses HTTP(S) anchors and image-map links in the main document, file extensions, download attributes, MIME hints and common filename parameters. It cannot confirm availability or discover files hidden behind scripts, private frames, or server-only redirects. **Grab All Links** remains a separate manual action. For local tests use `npm ci --prefix tests/extension` and `npm test --prefix tests/extension` with Node 24.15+ or 26.
 
 ---
 
@@ -79,4 +86,5 @@ powershell -ExecutionPolicy Bypass -File .\build_installer.ps1
 
 ## 📜 License
 
-This project is licensed under the MIT License.
+This project is licensed under the **MIT License** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+If you adapt code from FoxLoader, please retain attribution to **FoxLoader (Ermiya Download Manager)**, **Ermiya Heidari**, <https://github.com/erm-iya/FoxLoader>, and <https://ermiya-h.ir>.

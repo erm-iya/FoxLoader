@@ -4,6 +4,6 @@
   "path": "ermiya-core.exe",
   "type": "stdio",
   "allowed_origins": [
-    "chrome-extension://*/"
+    "chrome-extension://REPLACE_WITH_PUBLISHED_EXTENSION_ID/"
   ]
 }

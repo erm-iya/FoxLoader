@@ -1,27 +1,36 @@
 # Third-Party Notices & License Attributions
 
-This project, **FoxLoader (Ermiya Download Manager)**, incorporates concepts, architectural patterns, and capabilities inspired by and adapted from open-source software under their respective licenses.
+## 1. FoxLoader License (Owner Decision — 2026-12-28)
+
+**FoxLoader (Ermiya Download Manager)** is distributed under the permissive **MIT License** (see `LICENSE`).
+Any derivative work or adapted source code should preserve attribution to:
+
+- **Project:** FoxLoader (Ermiya Download Manager)
+- **Author:** Ermiya Heidari
+- **Repository:** https://github.com/erm-iya/FoxLoader
+- **Website:** https://ermiya-h.ir
 
 ---
 
-## 1. Mister Download Manager (MDM)
-- **Author:** Ahmed Nefzaoui
-- **Repository:** https://github.com/anefzaoui/misterdownloadmanager
-- **License:** GNU General Public License v3.0 or later (GPL-3.0-or-later)
+## 2. Architectural Inspirations & Third-Party References
 
-### Components Adapted and Inspired by Mister Download Manager:
-1. **Browser-Like Header & TLS Emulation (`core/src/job/http.rs`):**
-   - Emulation of modern Chromium headers (`sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform`, `sec-fetch-*`, and realistic `Accept` / `Accept-Language` headers) to bypass Cloudflare and CDN bot-detection mechanisms.
-   - Robust fallback from `HEAD` requests to `GET Range: bytes=0-0` when origin servers refuse `HEAD` probes with HTTP 403 / 405.
-2. **Model Context Protocol (MCP) Integration (`core/src/mcp/`):**
-   - AI assistant stdio bridge enabling tools for listing, adding, pausing, and resuming downloads from LLMs (Claude, Cursor, Antigravity, VS Code).
-3. **BitTorrent Architecture & Magnet Link Ingestion (`core/src/job/torrent.rs`):**
-   - Architecture for background BitTorrent session handling and magnet URL parsing utilizing `librqbit`.
-4. **Post-Download Auto-Extraction (`core/src/extract/`):**
-   - Automatic archive extraction logic for finished `.zip` downloads.
+- **Mister Download Manager (MDM)**
+  - **Author:** Ahmed Nefzaoui
+  - **Repository:** https://github.com/anefzaoui/misterdownloadmanager
+  - **Upstream License:** GNU General Public License v3.0 or later (GPL-3.0-or-later)
+  - **Scope Note:** FoxLoader drew high-level architectural concepts (browser-like HTTP headers and HEAD→GET fallback in `core/src/job/http.rs`, stdio MCP tool surface in `core/src/mcp.rs`, magnet/torrent design notes in `core/src/job/torrent.rs`, and post-download archive extraction concepts in `core/src/extract.rs`).
+  - **Compliance Note:** Previous documentation erroneously stated that `LICENSE` contained GPL-3.0. All FoxLoader files are intended as independent MIT-licensed implementations; if any verbatim GPL-3.0 source code from an upstream project is ever imported or copied into the repository, that component must either be replaced with an independent implementation or licensed in compliance with GPL-3.0 obligations.
 
 ---
 
-## 2. License Terms (GNU General Public License v3.0)
+## 3. Bundled & Optional Runtime Dependencies (M7 / M8 Verification)
 
-FoxLoader adheres to the terms of the GNU General Public License v3.0. A complete copy of the GPL-3.0 license is provided in the `LICENSE` file at the root of this repository.
+- **`librqbit` v9.1.0** (`https://github.com/ikatson/rqbit`)
+  - **License:** Apache License 2.0 (`Apache-2.0`)
+  - **Compatibility:** Permissive and compatible with FoxLoader's MIT License.
+  - **Usage:** Real BitTorrent protocol engine in `core/src/job/torrent.rs` (magnet/metainfo resolution, selective file downloads, SHA-1 piece integrity verification, pause/resume with fastresume, rate limits, and clean session teardown).
+- **Archive Extraction Tools (Host-Provided, Not Bundled)**
+  - Windows `bsdtar` (`tar.exe`, BSD-2-Clause) for ZIP, TAR, TAR.GZ/TGZ.
+  - Optional host-installed `7z.exe` (7-Zip / NanaZip, LGPL-2.1+ / MIT wrapper) for 7z and RAR/RAR5 archives.
+- **Media Stream Muxing (Host-Provided, Optional, Not Bundled)**
+  - Optional host-installed `ffmpeg` on `PATH` is invoked externally only when muxing separate DASH video and audio tracks; FoxLoader does not bundle or statically link FFmpeg binaries.

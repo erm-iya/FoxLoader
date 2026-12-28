@@ -1,5 +1,8 @@
+pub mod bandwidth;
 pub mod job;
 pub mod manager;
+pub mod network;
+pub mod owner;
 pub mod queue;
 pub mod server;
 pub mod settings;

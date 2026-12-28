@@ -6,10 +6,6 @@
     xmlns:local="using:ErmiyaDesktop"
     Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
 
-    <Page.Resources>
-        <local:ProgressWidthConverter x:Key="WidthConverter"/>
-    </Page.Resources>
-
     <Grid>
     <NavigationView x:Name="NavView" PaneDisplayMode="Left" IsSettingsVisible="True" IsBackButtonVisible="Collapsed" SelectionChanged="NavView_SelectionChanged" BackRequested="NavView_BackRequested">
         <NavigationView.MenuItems>
@@ -157,13 +153,14 @@
                 <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
             </Grid.RowDefinitions>
 
-            <InfoBar x:Name="PageNotification" Grid.Row="0" VerticalAlignment="Top" IsOpen="False" Margin="12,4,12,0" Canvas.ZIndex="99"/>
+            <InfoBar x:Name="PageNotification" Grid.Row="0" IsOpen="False" Margin="12,6,12,0"/>
 
             <!-- Top Toolbar -->
-            <CommandBar Grid.Row="0" DefaultLabelPosition="Right" Background="Transparent">
+            <CommandBar x:Name="TopCommandBar" Grid.Row="1" DefaultLabelPosition="Right" Background="Transparent">
                 <AppBarButton x:Name="BtnAddUrl" Icon="Add" Label="Add URL" Click="AddDownloadBtn_Click" />
                 <AppBarButton x:Name="BtnBatchUrls" Icon="List" Label="Batch URLs">
                     <AppBarButton.Flyout>
@@ -196,7 +193,7 @@
             </CommandBar>
 
             <!-- Columns Header (Interactive Sorting) -->
-            <Grid Grid.Row="1" Padding="12,8" Background="{ThemeResource LayerFillColorAltBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,1,0,1">
+            <Grid Grid.Row="2" Padding="12,8" Background="{ThemeResource LayerFillColorAltBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,1,0,1">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="3*"/>
                     <ColumnDefinition Width="1*"/>
@@ -238,7 +235,7 @@
             </Grid>
 
             <!-- Downloads List -->
-            <ListView x:Name="DownloadsList" Grid.Row="2" SelectionMode="Extended" KeyDown="DownloadsList_KeyDown" ShowsScrollingPlaceholders="True">
+            <ListView x:Name="DownloadsList" Grid.Row="3" SelectionMode="Extended" KeyDown="DownloadsList_KeyDown" ShowsScrollingPlaceholders="True">
                 <ListView.ItemContainerStyle>
                     <Style TargetType="ListViewItem">
                         <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -343,7 +340,7 @@
                             <TextBlock Grid.Column="4" Text="{Binding SpeedText}" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                             
                             <!-- Last Try -->
-                            <TextBlock Grid.Column="5" Text="Today" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                            <TextBlock Grid.Column="5" Text="{Binding LastTryText}" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
                         </Grid>
                     </DataTemplate>
                 </ListView.ItemTemplate>
@@ -362,15 +359,16 @@
                        CloseButtonText="Cancel"
                        DefaultButton="Primary"
                        PrimaryButtonClick="NewDownloadDialog_PrimaryButtonClick">
-            <StackPanel Spacing="16" Margin="0,16,0,0" MinWidth="500">
-                <TextBox x:Name="UrlTextBox" Header="Address" PlaceholderText="https://..." TextChanged="UrlTextBox_TextChanged" />
+            <StackPanel Spacing="14" Margin="0,16,0,0" MinWidth="420">
+                <TextBlock x:Name="NewDownloadErrorText" Foreground="{ThemeResource SystemFillColorCriticalBrush}" Visibility="Collapsed" TextWrapping="Wrap"/>
+                <TextBox x:Name="UrlTextBox" Header="Address" FlowDirection="LeftToRight" PlaceholderText="https://..." TextChanged="UrlTextBox_TextChanged" />
                 <TextBox x:Name="FileNameTextBox" Header="File Name" PlaceholderText="example.zip" />
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBox x:Name="SavePathTextBox" Header="Save to" PlaceholderText="C:\Downloads" Margin="0,0,8,0" />
+                    <TextBox x:Name="SavePathTextBox" Header="Save to" FlowDirection="LeftToRight" PlaceholderText="C:\Downloads" Margin="0,0,8,0" />
                     <Button x:Name="BrowseButton" Content="..." Grid.Column="1" VerticalAlignment="Bottom" Height="32" Click="BrowseButton_Click" />
                 </Grid>
                 <ComboBox x:Name="CategoryComboBox" Header="Category" SelectedIndex="0" HorizontalAlignment="Stretch" SelectionChanged="CategoryComboBox_SelectionChanged">
@@ -404,12 +402,12 @@
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
-                    <TextBox x:Name="BatchWebpageUrlBox" Header="Extract links from Webpage (Optional)" PlaceholderText="https://example.com/downloads.html" Margin="0,0,8,0"/>
+                    <TextBox x:Name="BatchWebpageUrlBox" Header="Extract links from Webpage (Optional)" FlowDirection="LeftToRight" PlaceholderText="https://example.com/downloads.html" Margin="0,0,8,0"/>
                     <Button Content="Grab Links" Grid.Column="1" VerticalAlignment="Bottom" Height="32" Click="GrabLinksFromWebpage_Click"/>
                 </Grid>
 
                 <TextBlock Text="Download URLs (one per line):" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                <TextBox x:Name="BatchUrlsTextBox" AcceptsReturn="True" Height="130" PlaceholderText="https://example.com/file1.zip&#10;https://example.com/file2.zip"/>
+                <TextBox x:Name="BatchUrlsTextBox" FlowDirection="LeftToRight" AcceptsReturn="True" Height="130" PlaceholderText="https://example.com/file1.zip&#10;https://example.com/file2.zip"/>
                 
                 <CheckBox x:Name="HideHtmlCheckBox" Content="Hide HTML files (.html, .htm, .php, .asp)" IsChecked="True"/>
 
@@ -427,7 +425,7 @@
                         <ComboBoxItem Content="Main Queue" Tag="main"/>
                         <ComboBoxItem Content="Night Queue" Tag="night"/>
                     </ComboBox>
-                    <TextBox x:Name="BatchSavePathBox" Header="Custom Folder" Grid.Column="1" Margin="8,0,0,0"/>
+                    <TextBox x:Name="BatchSavePathBox" FlowDirection="LeftToRight" Header="Custom Folder" Grid.Column="1" Margin="8,0,0,0"/>
                 </Grid>
             </StackPanel>
         </ContentDialog>
@@ -467,7 +465,7 @@
                     </Grid.RowDefinitions>
                     
                     <TextBlock Grid.Row="0" Grid.Column="0" Text="URL:" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="0,4"/>
-                    <TextBox x:Name="PropUrlText" Grid.Row="0" Grid.Column="1" IsReadOnly="True" Margin="0,4"/>
+                    <TextBox x:Name="PropUrlText" FlowDirection="LeftToRight" Grid.Row="0" Grid.Column="1" IsReadOnly="True" Margin="0,4"/>
                     
                     <TextBlock Grid.Row="1" Grid.Column="0" Text="Size:" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="0,4"/>
                     <TextBlock x:Name="PropSizeText" Grid.Row="1" Grid.Column="1" Margin="0,4"/>
@@ -476,7 +474,7 @@
                     <TextBlock x:Name="PropSpeedText" Grid.Row="2" Grid.Column="1" Margin="0,4"/>
                     
                     <TextBlock Grid.Row="3" Grid.Column="0" Text="Path:" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Margin="0,4"/>
-                    <TextBlock x:Name="PropPathText" Grid.Row="3" Grid.Column="1" Margin="0,4"/>
+                    <TextBlock x:Name="PropPathText" FlowDirection="LeftToRight" Grid.Row="3" Grid.Column="1" Margin="0,4" TextTrimming="CharacterEllipsis"/>
                 </Grid>
 
                 <!-- Checksum Section -->
@@ -507,7 +505,8 @@
                 <TextBlock Text="It's possible to add a group of sequential file names like img001.jpg, img002.jpg, etc., img100.jpg to FoxLoader download queue. Use the asterisk wildcard (*) for the file name pattern.&#10;For example: http://www.example.com/pictures/img*.jpg"
                            TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="12.5"/>
 
-                <TextBox x:Name="WildcardAddressBox" Header="Address" PlaceholderText="http://www.example.com/pictures/img*.jpg" TextChanged="WildcardAddress_TextChanged"/>
+                <TextBox x:Name="WildcardAddressBox" FlowDirection="LeftToRight" Header="Address" PlaceholderText="http://www.example.com/pictures/img*.jpg" TextChanged="WildcardAddress_TextChanged"/>
+                <TextBlock x:Name="WildcardErrorText" Foreground="{ThemeResource SystemFillColorCriticalBrush}" Visibility="Collapsed" TextWrapping="Wrap"/>
 
                 <Border BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="12" Background="{ThemeResource LayerFillColorDefaultBrush}">
                     <StackPanel Spacing="10">
@@ -584,7 +583,8 @@
                        CloseButtonText="Cancel"
                        DefaultButton="Primary"
                        PrimaryButtonClick="BatchAllLinksDialog_PrimaryButtonClick">
-            <Grid MinWidth="750" MaxWidth="960" MinHeight="440" MaxHeight="560" RowSpacing="10">
+            <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+            <Grid MinWidth="420" MaxWidth="860" MinHeight="380" MaxHeight="540" RowSpacing="10">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
@@ -660,10 +660,10 @@
                     <Border BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="6" Padding="10" Background="{ThemeResource LayerFillColorDefaultBrush}">
                         <StackPanel Spacing="6">
                             <TextBlock Text="Save To" FontWeight="SemiBold"/>
-                            <RadioButton x:Name="SaveToCategoryRuleRadio" Content="Every file according to category" IsChecked="True"/>
+                            <RadioButton x:Name="SaveToCategoryRuleRadio" GroupName="BatchAllLinksSaveTo" Content="Every file according to category" IsChecked="True" Checked="BatchSaveMode_Changed"/>
                             <StackPanel Orientation="Horizontal" Spacing="6">
-                                <RadioButton x:Name="SaveToOneCategoryRadio" Content="All to category:" VerticalAlignment="Center"/>
-                                <ComboBox x:Name="SaveToCategoryComboBox" SelectedIndex="0" Width="140">
+                                <RadioButton x:Name="SaveToOneCategoryRadio" GroupName="BatchAllLinksSaveTo" Content="All to category:" VerticalAlignment="Center" Checked="BatchSaveMode_Changed"/>
+                                <ComboBox x:Name="SaveToCategoryComboBox" SelectedIndex="0" Width="130" IsEnabled="False">
                                     <ComboBoxItem Content="General"/>
                                     <ComboBoxItem Content="Compressed"/>
                                     <ComboBoxItem Content="Documents"/>
@@ -678,8 +678,8 @@
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <RadioButton x:Name="SaveToOneDirRadio" Content="All to folder:" Grid.Column="0" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                <TextBox x:Name="SaveToOneDirTextBox" Grid.Column="1" Margin="0,0,6,0"/>
+                                <RadioButton x:Name="SaveToOneDirRadio" GroupName="BatchAllLinksSaveTo" Content="All to folder:" Grid.Column="0" VerticalAlignment="Center" Margin="0,0,6,0" Checked="BatchSaveMode_Changed"/>
+                                <TextBox x:Name="SaveToOneDirTextBox" FlowDirection="LeftToRight" Grid.Column="1" Margin="0,0,6,0" IsEnabled="False"/>
                                 <Button Content="..." Grid.Column="2" Click="BrowseSaveToOneDir_Click"/>
                             </Grid>
                         </StackPanel>
@@ -694,6 +694,7 @@
                     </StackPanel>
                 </Grid>
             </Grid>
+            </ScrollViewer>
         </ContentDialog>
 
         <!-- Edit Queue Modal -->
@@ -703,7 +704,7 @@
                        CloseButtonText="Cancel"
                        DefaultButton="Primary"
                        PrimaryButtonClick="EditQueueDialog_PrimaryButtonClick">
-            <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="520" MinWidth="540">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="520" MinWidth="420">
                 <StackPanel Spacing="14" Margin="0,8,0,0">
                     <!-- General Settings -->
                     <Border Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="14">
@@ -730,15 +731,25 @@
                             <ToggleSwitch x:Name="EditQueueSchedStopToggle" Header="Auto Stop Schedule" Toggled="EditQueueSchedStopToggle_Toggled"/>
                             <TimePicker x:Name="EditQueueStopTimePicker" Header="Stop At" Margin="0,0,0,8"/>
                             <TextBlock Text="Active Days" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <CheckBox x:Name="EditQueueDayMon" Content="Mon" IsChecked="True"/>
-                                <CheckBox x:Name="EditQueueDayTue" Content="Tue" IsChecked="True"/>
-                                <CheckBox x:Name="EditQueueDayWed" Content="Wed" IsChecked="True"/>
-                                <CheckBox x:Name="EditQueueDayThu" Content="Thu" IsChecked="True"/>
-                                <CheckBox x:Name="EditQueueDayFri" Content="Fri" IsChecked="True"/>
-                                <CheckBox x:Name="EditQueueDaySat" Content="Sat" IsChecked="True"/>
-                                <CheckBox x:Name="EditQueueDaySun" Content="Sun" IsChecked="True"/>
-                            </StackPanel>
+                            <Grid ColumnSpacing="8" RowSpacing="4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <CheckBox x:Name="EditQueueDayMon" Grid.Row="0" Grid.Column="0" Content="Mon" IsChecked="True" MinWidth="0"/>
+                                <CheckBox x:Name="EditQueueDayTue" Grid.Row="0" Grid.Column="1" Content="Tue" IsChecked="True" MinWidth="0"/>
+                                <CheckBox x:Name="EditQueueDayWed" Grid.Row="0" Grid.Column="2" Content="Wed" IsChecked="True" MinWidth="0"/>
+                                <CheckBox x:Name="EditQueueDayThu" Grid.Row="0" Grid.Column="3" Content="Thu" IsChecked="True" MinWidth="0"/>
+                                <CheckBox x:Name="EditQueueDayFri" Grid.Row="1" Grid.Column="0" Content="Fri" IsChecked="True" MinWidth="0"/>
+                                <CheckBox x:Name="EditQueueDaySat" Grid.Row="1" Grid.Column="1" Content="Sat" IsChecked="True" MinWidth="0"/>
+                                <CheckBox x:Name="EditQueueDaySun" Grid.Row="1" Grid.Column="2" Content="Sun" IsChecked="True" MinWidth="0"/>
+                            </Grid>
                         </StackPanel>
                     </Border>
 

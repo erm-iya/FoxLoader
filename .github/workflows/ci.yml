@@ -1,0 +1,97 @@
+name: FoxLoader Windows CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      run_interactive_winui:
+        description: 'Run interactive WinUI desktop job'
+        required: false
+        type: boolean
+        default: false
+      regression_mode:
+        description: 'Baseline (report expected P0 repros) or Strict (require all P0 fixed)'
+        required: false
+        type: choice
+        options: [ Strict, Baseline ]
+        default: Strict
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Windows Build, Contracts & Core Tests
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Record source commit
+        shell: pwsh
+        run: |
+          $head = (git rev-parse HEAD).Trim()
+          Write-Host "Building from commit: $head"
+          if ($head -ne "${{ github.sha }}") { throw "Commit mismatch: $head != ${{ github.sha }}" }
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '26.x'
+
+      - name: Install extension test dependencies
+        shell: pwsh
+        run: npm ci --prefix tests/extension --ignore-scripts
+
+      - name: Run M0 test suites with zero-test guards
+        shell: pwsh
+        run: |
+          $mode = "${{ inputs.regression_mode || 'Strict' }}"
+          ./scripts/run-m0-tests.ps1 -Mode $mode -TargetDir "$env:RUNNER_TEMP\fox-ci-core" -HarnessDir "$env:RUNNER_TEMP\fox-ci-harness"
+
+      - name: Verify production core binary omits test-harness banner
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p ermiya-core --target-dir "$env:RUNNER_TEMP\fox-ci-prod"
+          $ver = & "$env:RUNNER_TEMP\fox-ci-prod\release\ermiya-core.exe" --version
+          Write-Host $ver
+          if ($ver -match 'isolated test harness') {
+            throw "Production build unexpectedly includes test-harness feature!"
+          }
+
+  winui-interactive:
+    name: Interactive WinUI Tests (Manual / Dedicated Runner)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_interactive_winui }}
+    runs-on: windows-latest
+    needs: build-and-test
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Run interactive WinUI suite
+        shell: pwsh
+        run: dotnet run --project tests/winui/FoxLoader.WinuiTests.csproj -- --suite interactive --allow-interactive

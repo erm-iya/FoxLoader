@@ -16,6 +16,8 @@ pub struct DownloadEngineSettings {
     pub custom_user_agent: String,
     pub track_deleted_files: bool,
     pub delete_file_on_cancel: bool,
+    #[serde(default)]
+    pub auto_extract: bool,
 }
 
 impl Default for DownloadEngineSettings {
@@ -38,6 +40,7 @@ impl Default for DownloadEngineSettings {
             custom_user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 FoxLoader/1.0".to_string(),
             track_deleted_files: true,
             delete_file_on_cancel: false,
+            auto_extract: false,
         }
     }
 }
@@ -238,25 +241,21 @@ impl Default for AppSettings {
 }
 
 pub fn resolve_config_path(filename: &str) -> std::path::PathBuf {
-    // 1. Check development directory first (D:\Project)
-    if let Ok(cwd) = std::env::current_dir() {
-        let candidate = cwd.join("..").join(filename);
-        if candidate.exists() {
-            return candidate;
+    // 1. Explicit isolated profile override (used by sandboxed QA and desktop tests).
+    if let Ok(override_dir) = std::env::var("FOXLOADER_PROFILE_DIR") {
+        let trimmed = override_dir.trim();
+        let path = std::path::Path::new(trimmed);
+        if !trimmed.is_empty() && path.is_absolute() {
+            let _ = std::fs::create_dir_all(path);
+            return path.join(filename);
         }
     }
 
-    // 2. Check and prioritize User Profile
+    // 2. Canonical single user profile directory (~/.FoxLoader) (S02).
     if let Ok(userprofile) = std::env::var("USERPROFILE") {
         let foxloader_dir = std::path::Path::new(&userprofile).join(".FoxLoader");
-        let candidate = foxloader_dir.join(filename);
-        if candidate.exists() {
-            return candidate;
-        }
-        
-        // If it doesn't exist anywhere in priority paths, create .FoxLoader and use it
         let _ = std::fs::create_dir_all(&foxloader_dir);
-        return candidate;
+        return foxloader_dir.join(filename);
     }
 
     // 3. Fallback to CWD
@@ -269,18 +268,43 @@ pub struct SettingsManager {
 }
 
 impl SettingsManager {
+    #[cfg(test)]
+    pub(crate) fn in_memory(settings: AppSettings) -> Self {
+        Self {
+            file_path: String::new(),
+            settings: Arc::new(RwLock::new(settings)),
+        }
+    }
+
     pub fn new(path: &str) -> Self {
         let resolved = resolve_config_path(path);
         let loaded = if resolved.exists() {
-            if let Ok(content) = std::fs::read_to_string(&resolved) {
-                serde_json::from_str::<AppSettings>(&content).unwrap_or_default()
-            } else {
-                AppSettings::default()
+            match std::fs::read_to_string(&resolved) {
+                Ok(content) => match serde_json::from_str::<AppSettings>(content.trim_start_matches('\u{FEFF}')) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        eprintln!("Failed to parse settings file {}: {e}", resolved.display());
+                        let bak_path = resolved.with_file_name(format!(
+                            "{}.bak",
+                            resolved.file_name().and_then(|s| s.to_str()).unwrap_or("settings.json")
+                        ));
+                        std::fs::read_to_string(&bak_path)
+                            .ok()
+                            .and_then(|b| serde_json::from_str::<AppSettings>(&b).ok())
+                            .unwrap_or_default()
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Failed to read settings file {}: {e}", resolved.display());
+                    AppSettings::default()
+                }
             }
         } else {
             let default_settings = AppSettings::default();
             if let Ok(json) = serde_json::to_string_pretty(&default_settings) {
-                let _ = std::fs::write(&resolved, json);
+                if let Err(e) = crate::storage::atomic_write_file(&resolved, &json) {
+                    eprintln!("Failed to initialize settings file {}: {e}", resolved.display());
+                }
             }
             default_settings
         };
@@ -296,12 +320,12 @@ impl SettingsManager {
     }
 
     pub async fn update(&self, new_settings: AppSettings) -> Result<(), String> {
-        let mut guard = self.settings.write().await;
-        *guard = new_settings.clone();
-        drop(guard);
-
         let json = serde_json::to_string_pretty(&new_settings).map_err(|e| e.to_string())?;
-        std::fs::write(&self.file_path, json).map_err(|e| e.to_string())?;
+        // Persist atomically before updating in-memory state so failed writes do not report phantom updates.
+        crate::storage::atomic_write_file(std::path::Path::new(&self.file_path), &json)
+            .map_err(|e| format!("Failed to persist settings: {e}"))?;
+        let mut guard = self.settings.write().await;
+        *guard = new_settings;
         Ok(())
     }
 }

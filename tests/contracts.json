@@ -1,0 +1,21 @@
+{
+  "interactive": {
+    "url": "http://127.0.0.1/release.zip?build=2&part=1%2B2",
+    "file_name": "release.zip"
+  },
+  "batch": {
+    "page_url": "http://127.0.0.1/index.html",
+    "links": [{ "url": "http://127.0.0.1/demo.tar", "file_name": "demo.tar", "file_type": "tar", "link_text": "Demo" }]
+  },
+  "status": [{
+    "id": 42, "url": "http://127.0.0.1/demo.tar", "file_name": "demo.tar",
+    "save_path": "fixture", "queue": "night", "total_size": null, "downloaded": 512,
+    "status_text": "Paused", "chunks": [{"start": 0, "end": 1023, "downloaded": 512}]
+  }],
+  "settings": {
+    "port": 19031,
+    "speed_limiter": { "enabled": true, "global_speed_limit": 1024 },
+    "queues": [{ "id": "fixture", "name": "Fixture", "max_concurrent": 1, "stop_on_empty": false,
+      "scheduler_enabled": false, "active_days": [], "start_time": null, "stop_time": null, "power_action_on_finish": "None" }]
+  }
+}

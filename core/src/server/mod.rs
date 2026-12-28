@@ -19,6 +19,25 @@ pub struct AddDownloadReq {
     pub save_path: String,
     pub start_immediately: bool,
     pub queue: String,
+    #[serde(default)]
+    pub torrent_mode: bool,
+    #[serde(default)]
+    pub only_files: Option<Vec<usize>>,
+    #[serde(default)]
+    pub initial_peers: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub struct TorrentInspectReq {
+    pub url: String,
+    #[serde(default)]
+    pub initial_peers: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+pub struct TorrentSelectFilesReq {
+    pub id: u64,
+    pub only_files: Vec<usize>,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +77,12 @@ pub struct QueueMoveReq {
 #[derive(Deserialize)]
 pub struct QueueActionPayload {
     pub queue_id: String,
+}
+
+#[derive(Deserialize)]
+pub struct SpeedLimitReq {
+    pub id: u64,
+    pub speed_limit: u64,
 }
 
 #[derive(Serialize)]
@@ -179,6 +204,42 @@ fn create_reuse_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpLis
 }
 
 pub async fn start_server(manager: DownloadManager) {
+    let config_dir = crate::settings::resolve_config_path("database.json")
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+    // Acquire exclusive profile ownership BEFORE binding, loading DB, or launching workers.
+    let owner_guard = match crate::owner::ProfileOwnerGuard::acquire(&config_dir, 0) {
+        Ok(guard) => guard,
+        Err(err) => {
+            eprintln!("FoxLoader refusing to start duplicate owner: {err}");
+            return;
+        }
+    };
+
+    #[cfg(feature = "test-harness")]
+    let listener = {
+        // Keep the OS-assigned port reserved until the test process exits.
+        let listener = create_reuse_listener(([127, 0, 0, 1], 0).into()).unwrap();
+        manager.settings_manager.settings.write().await.port = listener.local_addr().unwrap().port();
+        listener
+    };
+    #[cfg(not(feature = "test-harness"))]
+    let listener = match bind_configured_port(manager.settings_manager.get().await.port).await {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("FoxLoader failed to bind HTTP listener before worker startup: {err}");
+            return;
+        }
+    };
+
+    let bound_port = listener.local_addr().expect("bound listener address").port();
+    if let Err(err) = owner_guard.update_port(bound_port) {
+        eprintln!("FoxLoader failed to publish owner port {bound_port}: {err}");
+        return;
+    }
+
     manager.load_db().await;
     manager.start_background_workers();
 
@@ -203,70 +264,122 @@ pub async fn start_server(manager: DownloadManager) {
         .route("/queue_empty", post(queue_empty_handler))
         .route("/queue_reorder", post(queue_reorder_handler))
         .route("/queue_move", post(queue_move_handler))
+        .route("/speed_limit", post(speed_limit_handler))
         .route("/verify_checksum", post(verify_checksum_handler))
         .route("/export_json", get(export_json_handler))
         .route("/import_json", post(import_json_handler))
         .route("/extract", post(extract_handler))
+        .route("/torrent/inspect", post(torrent_inspect_handler))
+        .route("/torrent/select_files", post(torrent_select_files_handler))
         .layer(middleware::from_fn_with_state(manager.clone(), api_key_middleware))
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(manager.clone());
 
-    // Dynamic port resolution from settings with fallback
-    let configured_port = manager.settings_manager.get().await.port;
+    eprintln!("FoxLoader Server running on http://127.0.0.1:{}", bound_port);
+    let _ = axum::serve(listener, app).await;
+    drop(owner_guard);
+}
+
+#[cfg(not(feature = "test-harness"))]
+async fn bind_configured_port(configured_port: u16) -> std::io::Result<tokio::net::TcpListener> {
     let target_port = if configured_port >= 1024 { configured_port } else { 2764 };
     let addr = SocketAddr::from(([127, 0, 0, 1], target_port));
 
-    let listener = match create_reuse_listener(addr) {
-        Ok(l) => l,
-        Err(_) => {
-            let fallback_addr = SocketAddr::from(([127, 0, 0, 1], 2764));
-            match create_reuse_listener(fallback_addr) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("Port 2764 is already bound by existing FoxLoader process ({}). Operating in companion/bridge mode.", e);
-                    loop {
-                        tokio::time::sleep(tokio::time::Duration::from_secs(3600)).await;
-                    }
-                }
+    match create_reuse_listener(addr) {
+        Ok(l) => Ok(l),
+        Err(first_err) => {
+            if target_port == 2764 {
+                return Err(first_err);
             }
+            let fallback_addr = SocketAddr::from(([127, 0, 0, 1], 2764));
+            create_reuse_listener(fallback_addr)
         }
-    };
+    }
+}
 
-    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(target_port);
-    println!("FoxLoader Server running on http://127.0.0.1:{}", bound_port);
-    let _ = axum::serve(listener, app).await;
+fn parse_peer_addrs(raw: Option<Vec<String>>) -> Vec<SocketAddr> {
+    raw.unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| s.trim().parse::<SocketAddr>().ok())
+        .collect()
 }
 
 async fn add_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<AddDownloadReq>,
-) -> Json<AddDownloadRes> {
-    let id = manager.add_download(
-        payload.url,
-        payload.file_name,
-        payload.save_path,
-        payload.start_immediately,
-        payload.queue,
-    ).await;
-    Json(AddDownloadRes { id })
+) -> Response {
+    let peers = parse_peer_addrs(payload.initial_peers);
+    match manager
+        .add_download_with_options(
+            payload.url,
+            payload.file_name,
+            payload.save_path,
+            payload.start_immediately,
+            payload.queue,
+            payload.torrent_mode,
+            payload.only_files,
+            peers,
+        )
+        .await
+    {
+        Ok(id) => Json(AddDownloadRes { id }).into_response(),
+        Err(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+    }
 }
 
 async fn batch_add_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<BatchAddReq>,
-) -> Json<Vec<u64>> {
+) -> Response {
     let mut ids = Vec::new();
     for item in payload.items {
-        let id = manager.add_download(
-            item.url,
-            item.file_name,
-            item.save_path,
-            item.start_immediately,
-            item.queue,
-        ).await;
-        ids.push(id);
+        let peers = parse_peer_addrs(item.initial_peers);
+        match manager
+            .add_download_with_options(
+                item.url,
+                item.file_name,
+                item.save_path,
+                item.start_immediately,
+                item.queue,
+                item.torrent_mode,
+                item.only_files,
+                peers,
+            )
+            .await
+        {
+            Ok(id) => ids.push(id),
+            Err(msg) => return (StatusCode::NOT_FOUND, msg).into_response(),
+        }
     }
-    Json(ids)
+    Json(ids).into_response()
+}
+
+async fn torrent_inspect_handler(
+    State(manager): State<DownloadManager>,
+    Json(payload): Json<TorrentInspectReq>,
+) -> Response {
+    let peers = parse_peer_addrs(payload.initial_peers);
+    match manager
+        .torrent_engine
+        .inspect_torrent(&payload.url, &peers)
+        .await
+    {
+        Ok(res) => Json(res).into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+    }
+}
+
+async fn torrent_select_files_handler(
+    State(manager): State<DownloadManager>,
+    Json(payload): Json<TorrentSelectFilesReq>,
+) -> Response {
+    match manager
+        .select_torrent_files(payload.id, payload.only_files)
+        .await
+    {
+        Ok(()) => (StatusCode::OK, "OK").into_response(),
+        Err(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+    }
 }
 
 async fn add_interactive_handler(
@@ -305,26 +418,32 @@ async fn status_handler(State(manager): State<DownloadManager>) -> Json<Vec<JobS
 async fn pause_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<JobActionReq>,
-) -> &'static str {
-    manager.pause_job(payload.id).await;
-    "OK"
+) -> Response {
+    match manager.pause_job(payload.id).await {
+        Ok(()) => (StatusCode::OK, "OK").into_response(),
+        Err(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+    }
 }
 
 async fn resume_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<JobActionReq>,
-) -> &'static str {
-    manager.resume_job(payload.id).await;
-    "OK"
+) -> Response {
+    match manager.resume_job(payload.id).await {
+        Ok(()) => (StatusCode::OK, "OK").into_response(),
+        Err(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+    }
 }
 
 async fn delete_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<JobDeleteReq>,
-) -> &'static str {
+) -> Response {
     let delete_disk = payload.delete_from_disk.unwrap_or(false);
-    manager.delete_job(payload.id, delete_disk).await;
-    "OK"
+    match manager.delete_job(payload.id, delete_disk).await {
+        Ok(()) => (StatusCode::OK, "OK").into_response(),
+        Err(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+    }
 }
 
 async fn pause_all_handler(
@@ -350,13 +469,21 @@ async fn get_settings_handler(
 async fn update_settings_handler(
     State(manager): State<DownloadManager>,
     Json(new_settings): Json<AppSettings>,
-) -> &'static str {
+) -> Response {
     let old_port = manager.settings_manager.get().await.port;
     if new_settings.port != old_port {
-        println!("Port setting updated from {} to {}. Requires server restart to rebind.", old_port, new_settings.port);
+        eprintln!("Port setting updated from {} to {}. Requires server restart to rebind.", old_port, new_settings.port);
     }
-    let _ = manager.settings_manager.update(new_settings).await;
-    "OK"
+    let speed = new_settings.speed_limiter.clone();
+    let hosts = new_settings.per_host_settings.clone();
+    match manager.settings_manager.update(new_settings).await {
+        Ok(()) => {
+            manager.bandwidth_limiter.update_settings(&speed, &hosts).await;
+            manager.torrent_engine.apply_global_speed_limit(&speed).await;
+            (StatusCode::OK, "OK").into_response()
+        }
+        Err(e) => (StatusCode::INSUFFICIENT_STORAGE, format!("Settings save failed: {e}")).into_response(),
+    }
 }
 
 async fn get_queues_handler(
@@ -369,66 +496,121 @@ async fn get_queues_handler(
 async fn queue_toggle_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<QueueToggleReq>,
-) -> &'static str {
-    manager.queue_engine.set_queue_running(&payload.queue_id, payload.running).await;
-    "OK"
+) -> Response {
+    let canonical = match manager.resolve_existing_queue(&payload.queue_id).await {
+        Ok(q) if !q.is_empty() => q,
+        Ok(_) => return (StatusCode::NOT_FOUND, "Queue ID is required").into_response(),
+        Err(msg) => return (StatusCode::NOT_FOUND, msg).into_response(),
+    };
+    manager.queue_engine.set_queue_running(&canonical, payload.running).await;
+    if payload.running {
+        manager.process_queues().await;
+    }
+    (StatusCode::OK, "OK").into_response()
 }
 
 async fn queue_start_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<QueueActionPayload>,
-) -> &'static str {
-    manager.start_queue(&payload.queue_id).await;
-    "OK"
+) -> Response {
+    match manager.start_queue(&payload.queue_id).await {
+        Ok(()) => (StatusCode::OK, "OK").into_response(),
+        Err(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+    }
 }
 
 async fn queue_stop_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<QueueActionPayload>,
-) -> &'static str {
-    manager.stop_queue(&payload.queue_id).await;
-    "OK"
+) -> Response {
+    match manager.stop_queue(&payload.queue_id).await {
+        Ok(()) => (StatusCode::OK, "OK").into_response(),
+        Err(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+    }
 }
 
 async fn queue_empty_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<QueueActionPayload>,
-) -> &'static str {
-    manager.empty_queue(&payload.queue_id).await;
-    "OK"
+) -> Response {
+    match manager.empty_queue(&payload.queue_id).await {
+        Ok(()) => (StatusCode::OK, "OK").into_response(),
+        Err(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+    }
 }
 
 async fn queue_reorder_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<QueueReorderReq>,
-) -> &'static str {
-    let canonical = manager.normalize_queue_id(&payload.queue_id).await;
-    manager.queue_engine.reorder_queue(&canonical, payload.item_ids).await;
-    "OK"
+) -> Response {
+    match manager.reorder_queue(&payload.queue_id, payload.item_ids).await {
+        Ok(()) => (StatusCode::OK, "OK").into_response(),
+        Err(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+    }
 }
 
 async fn queue_move_handler(
     State(manager): State<DownloadManager>,
     Json(payload): Json<QueueMoveReq>,
-) -> &'static str {
-    manager.move_job_to_queue(payload.item_id, &payload.queue).await;
-    "OK"
+) -> Response {
+    match manager.move_job_to_queue(payload.item_id, &payload.queue).await {
+        Ok(()) => (StatusCode::OK, "OK").into_response(),
+        Err(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+    }
+}
+
+async fn speed_limit_handler(
+    State(manager): State<DownloadManager>,
+    Json(payload): Json<SpeedLimitReq>,
+) -> Response {
+    match manager.set_job_speed_limit(payload.id, payload.speed_limit).await {
+        Ok(()) => (StatusCode::OK, "OK").into_response(),
+        Err(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+    }
 }
 
 async fn verify_checksum_handler(
     Json(payload): Json<ChecksumReq>,
-) -> Json<ChecksumRes> {
-    match DownloadManager::calculate_checksum(&payload.file_path, &payload.algorithm) {
-        Ok(hash) => Json(ChecksumRes {
-            file_path: payload.file_path,
-            hash,
-            matches: None,
-        }),
-        Err(e) => Json(ChecksumRes {
-            file_path: payload.file_path,
-            hash: format!("Error: {}", e),
-            matches: Some(false),
-        }),
+) -> Response {
+    let file_path = payload.file_path.clone();
+    let algorithm = payload.algorithm.clone();
+    let expected = payload.expected_hash.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        DownloadManager::calculate_checksum(&file_path, &algorithm)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(hash)) => {
+            let matches = expected
+                .as_deref()
+                .map(|exp| hash.eq_ignore_ascii_case(exp.trim()));
+            Json(ChecksumRes {
+                file_path: payload.file_path,
+                hash,
+                matches,
+            })
+            .into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::NOT_FOUND,
+            Json(ChecksumRes {
+                file_path: payload.file_path,
+                hash: format!("Error: {e}"),
+                matches: Some(false),
+            }),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ChecksumRes {
+                file_path: payload.file_path,
+                hash: format!("Error: {e}"),
+                matches: Some(false),
+            }),
+        )
+            .into_response(),
     }
 }
 
@@ -443,13 +625,9 @@ async fn import_json_handler(
     Json(items): Json<Vec<DbItem>>,
 ) -> &'static str {
     for item in items {
-        manager.add_download(
-            item.url,
-            item.file_name,
-            item.save_path,
-            false,
-            item.queue,
-        ).await;
+        let _ = manager
+            .add_download(item.url, item.file_name, item.save_path, false, item.queue)
+            .await;
     }
     "OK"
 }
@@ -458,19 +636,18 @@ async fn import_json_handler(
 pub struct ExtractReq {
     pub file_path: String,
     pub output_folder: Option<String>,
-}
-
-#[derive(Serialize)]
-pub struct ExtractRes {
-    pub success: bool,
-    pub message: String,
+    #[serde(default)]
+    pub overwrite: bool,
 }
 
 async fn extract_handler(
     Json(payload): Json<ExtractReq>,
-) -> Json<ExtractRes> {
-    match crate::extract::auto_extract_archive(&payload.file_path, payload.output_folder.as_deref()).await {
-        Ok(msg) => Json(ExtractRes { success: true, message: msg }),
-        Err(err) => Json(ExtractRes { success: false, message: err }),
-    }
+) -> Json<crate::extract::ExtractOutcome> {
+    let outcome = crate::extract::extract_archive_detailed(
+        &payload.file_path,
+        payload.output_folder.as_deref(),
+        payload.overwrite,
+    )
+    .await;
+    Json(outcome)
 }

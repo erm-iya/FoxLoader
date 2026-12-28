@@ -15,16 +15,36 @@ target*/
 ReleaseOutput/
 ReleaseBundle/
 ZipBundle/
+test_pub/
 *.zip
+*.7z
+*.rar
+*.exe
+*.dll
+*.msi
+*.msix
 
-# Local Runtime Data & Downloads
+# Local Runtime Data, Configs & Downloads
 chat_docs.md
+AGENTS.md
+settings.json
+settings.json*.bak
+owner.lock
 *.ermiya
 *.tmp
+*.bak
 database.json
+database.json*.bak
 downloads/
-installer.iss
 docs/
+
+# Secrets & Dependencies
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+node_modules/
 
 # IDEs & OS
 .vscode/

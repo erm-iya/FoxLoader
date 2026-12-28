@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
+using ErmiyaDesktop.Localization;
 
 namespace ErmiyaDesktop
 {
@@ -10,7 +11,6 @@ namespace ErmiyaDesktop
         public const int WM_TRAYICON = WM_USER + 1024;
 
         private const int NIM_ADD = 0x00000000;
-        private const int NIM_MODIFY = 0x00000001;
         private const int NIM_DELETE = 0x00000002;
         private const int NIM_SETVERSION = 0x00000004;
 
@@ -79,6 +79,9 @@ namespace ErmiyaDesktop
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         private static extern bool Shell_NotifyIcon(int dwMessage, ref NOTIFYICONDATA lpData);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint RegisterWindowMessage(string lpString);
+
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr LoadImage(IntPtr hInst, string name, uint type, int cx, int cy, uint fuLoad);
 
@@ -88,7 +91,7 @@ namespace ErmiyaDesktop
         [DllImport("user32.dll")]
         private static extern IntPtr CreatePopupMenu();
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern bool AppendMenu(IntPtr hMenu, uint uFlags, uint uIDNewItem, string? lpNewItem);
 
         [DllImport("user32.dll")]
@@ -123,11 +126,14 @@ namespace ErmiyaDesktop
         private readonly Action _onSettings;
         private readonly Action _onToggleSpeedLimiter;
         private readonly Action _onExit;
+        private readonly uint _taskbarCreatedMsg;
 
         private NOTIFYICONDATA _nid;
         private IntPtr _hIcon = IntPtr.Zero;
         private SubclassProc? _subclassDelegate;
         private bool _isCreated = false;
+
+        public bool IsCreated => _isCreated;
 
         public TrayManager(
             IntPtr hwnd,
@@ -143,6 +149,7 @@ namespace ErmiyaDesktop
             _onSettings = onSettings;
             _onToggleSpeedLimiter = onToggleSpeedLimiter;
             _onExit = onExit;
+            _taskbarCreatedMsg = RegisterWindowMessage("TaskbarCreated");
 
             Initialize();
         }
@@ -160,6 +167,14 @@ namespace ErmiyaDesktop
                 _hIcon = LoadImage(IntPtr.Zero, iconPath, IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
             }
 
+            AddTrayIcon();
+
+            _subclassDelegate = WndProc;
+            SetWindowSubclass(_hwnd, _subclassDelegate, (UIntPtr)101, UIntPtr.Zero);
+        }
+
+        private void AddTrayIcon()
+        {
             _nid = new NOTIFYICONDATA
             {
                 cbSize = Marshal.SizeOf<NOTIFYICONDATA>(),
@@ -171,38 +186,39 @@ namespace ErmiyaDesktop
                 szTip = "FoxLoader"
             };
 
+            // Delete any stale entry first so repeated TaskbarCreated broadcasts remain idempotent.
+            Shell_NotifyIcon(NIM_DELETE, ref _nid);
             _isCreated = Shell_NotifyIcon(NIM_ADD, ref _nid);
             if (_isCreated)
             {
                 _nid.uTimeoutOrVersion = NOTIFYICON_VERSION_4;
                 Shell_NotifyIcon(NIM_SETVERSION, ref _nid);
             }
-
-            _subclassDelegate = WndProc;
-            SetWindowSubclass(_hwnd, _subclassDelegate, (UIntPtr)101, UIntPtr.Zero);
         }
 
         private IntPtr WndProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
         {
+            if (_taskbarCreatedMsg != 0 && uMsg == _taskbarCreatedMsg)
+            {
+                // Re-register tray icon after explorer.exe restarts (S07).
+                AddTrayIcon();
+                return IntPtr.Zero;
+            }
+
             if (uMsg == WM_TRAYICON)
             {
-                // In NOTIFYICON_VERSION_4, event code is in the low 16 bits of lParam
+                // In NOTIFYICON_VERSION_4, the notification code is stored in the low 16 bits of lParam.
                 int msg = (int)((long)lParam & 0xFFFF);
-                if (msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK || msg == NIN_SELECT)
+                if (msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK || msg == NIN_SELECT || msg == NIN_KEYSELECT)
                 {
                     _onOpen?.Invoke();
                     return IntPtr.Zero;
                 }
-                else if (msg == WM_RBUTTONUP)
+                if (msg == WM_RBUTTONUP || msg == WM_CONTEXTMENU)
                 {
                     ShowContextMenu();
                     return IntPtr.Zero;
                 }
-            }
-            else if (uMsg == WM_CONTEXTMENU)
-            {
-                ShowContextMenu();
-                return IntPtr.Zero;
             }
 
             return DefSubclassProc(hWnd, uMsg, wParam, lParam);
@@ -215,9 +231,10 @@ namespace ErmiyaDesktop
 
             try
             {
-                AppendMenu(hMenu, MF_STRING, CMD_OPEN, "Show Downloads");
-                AppendMenu(hMenu, MF_STRING, CMD_ADD, "Import From Clipboard");
-                AppendMenu(hMenu, MF_STRING, CMD_SETTINGS, "Settings");
+                var lm = LanguageManager.Instance;
+                AppendMenu(hMenu, MF_STRING, CMD_OPEN, lm.Get("Tray_ShowDownloads", "Show Downloads"));
+                AppendMenu(hMenu, MF_STRING, CMD_ADD, lm.Get("Tray_ImportClipboard", "Import From Clipboard"));
+                AppendMenu(hMenu, MF_STRING, CMD_SETTINGS, lm.Get("Tray_Settings", "Settings"));
 
                 bool speedLimiterEnabled = false;
                 try
@@ -228,10 +245,10 @@ namespace ErmiyaDesktop
                 catch { }
 
                 uint speedFlag = MF_STRING | (speedLimiterEnabled ? MF_CHECKED : MF_UNCHECKED);
-                AppendMenu(hMenu, speedFlag, CMD_SPEED_LIMITER, "Speed Limiter");
+                AppendMenu(hMenu, speedFlag, CMD_SPEED_LIMITER, lm.Get("Tray_SpeedLimiter", "Speed Limiter"));
 
                 AppendMenu(hMenu, MF_SEPARATOR, 0, null);
-                AppendMenu(hMenu, MF_STRING, CMD_EXIT, "Exit FoxLoader");
+                AppendMenu(hMenu, MF_STRING, CMD_EXIT, lm.Get("Tray_Exit", "Exit FoxLoader"));
 
                 GetCursorPos(out var pt);
                 SetForegroundWindow(_hwnd);
@@ -239,26 +256,11 @@ namespace ErmiyaDesktop
                 uint cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.X, pt.Y, 0, _hwnd, IntPtr.Zero);
                 PostMessage(_hwnd, WM_NULL, IntPtr.Zero, IntPtr.Zero);
 
-                if (cmd == CMD_OPEN)
-                {
-                    _onOpen?.Invoke();
-                }
-                else if (cmd == CMD_ADD)
-                {
-                    _onAdd?.Invoke();
-                }
-                else if (cmd == CMD_SETTINGS)
-                {
-                    _onSettings?.Invoke();
-                }
-                else if (cmd == CMD_SPEED_LIMITER)
-                {
-                    _onToggleSpeedLimiter?.Invoke();
-                }
-                else if (cmd == CMD_EXIT)
-                {
-                    _onExit?.Invoke();
-                }
+                if (cmd == CMD_OPEN) _onOpen?.Invoke();
+                else if (cmd == CMD_ADD) _onAdd?.Invoke();
+                else if (cmd == CMD_SETTINGS) _onSettings?.Invoke();
+                else if (cmd == CMD_SPEED_LIMITER) _onToggleSpeedLimiter?.Invoke();
+                else if (cmd == CMD_EXIT) _onExit?.Invoke();
             }
             finally
             {

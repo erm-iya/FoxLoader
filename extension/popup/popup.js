@@ -7,7 +7,13 @@ const POPUP_I18N = {
     statsSubActive: "Monitoring speed in background",
     statsTitleIdle: "FoxLoader Engine Idle",
     statsSubIdle: (n) => `${n} total tasks in database`,
-    openApp: "Open App",
+    openApp: "Refresh Status",
+    apiKeyLabel: "API Key",
+    apiKeyDesc: "Required if enabled in Desktop",
+    saveBtn: "Save",
+    savedBtn: "Saved!",
+    optionsHint: "Use the API Key and Port controls above to configure extension connection.",
+    statusRefreshed: (port) => `Connected to FoxLoader core on port ${port}.`,
     interceptLabel: "Intercept Downloads",
     interceptDesc: "Forward browser downloads to FoxLoader",
     snifferLabel: "Media & Video Sniffer",
@@ -39,7 +45,13 @@ const POPUP_I18N = {
     statsSubActive: "پایش سرعت دانلود در پس‌زمینه",
     statsTitleIdle: "موتور دانلود آماده‌به‌کار",
     statsSubIdle: (n) => `${n} فایل در پایگاه داده ثبت شده`,
-    openApp: "باز کردن برنامه",
+    openApp: "به‌روزرسانی وضعیت",
+    apiKeyLabel: "کلید API",
+    apiKeyDesc: "در صورت فعال‌بودن در نسخه دسکتاپ لازم است",
+    saveBtn: "ذخیره",
+    savedBtn: "ذخیره شد!",
+    optionsHint: "از بخش کلید API و پورت برای تنظیم اتصال افزونه استفاده کنید.",
+    statusRefreshed: (port) => `اتصال به هسته FoxLoader روی پورت ${port} برقرار است.`,
     interceptLabel: "رهگیری خودکار دانلودها",
     interceptDesc: "انتقال خودکار دانلودهای مرورگر به نرم‌افزار",
     snifferLabel: "شنودگر ویدیو و رسانه",
@@ -71,7 +83,13 @@ const POPUP_I18N = {
     statsSubActive: "چاودێریکردنی خێرایی لە پاشبنەما",
     statsTitleIdle: "مۆتۆری FoxLoader ئامادەیە",
     statsSubIdle: (n) => `${n} فایل لە داتابەیسدا تۆمارکراوە`,
-    openApp: "کردنەوەی بەرنامە",
+    openApp: "نوێکردنەوەی دۆخ",
+    apiKeyLabel: "کلیلی API",
+    apiKeyDesc: "پێویستە ئەگەر لە بەرنامەی سەر مێز چالاک کرابێت",
+    saveBtn: "پاشەکەوت",
+    savedBtn: "پاشەکەوت کرا!",
+    optionsHint: "بەشی کلیلی API و پۆرت بەکاربهێنە بۆ ڕێکخستنی پەیوەندی.",
+    statusRefreshed: (port) => `پەیوەندیکردن بە مۆتۆری FoxLoader لەسەر پۆرتی ${port} سەرکەوتوو بوو.`,
     interceptLabel: "گرتنی خودکاری داونلۆدەکان",
     interceptDesc: "ناردنی داونلۆدی وێبگەڕ ڕاستەوخۆ بۆ FoxLoader",
     snifferLabel: "دۆزەرەوەی ڤیدیۆ و میدیا",
@@ -133,17 +151,46 @@ document.addEventListener("DOMContentLoaded", async () => {
   const toggleDomainExceptionBtn = document.getElementById("toggleDomainExceptionBtn");
   const openDesktopBtn = document.getElementById("openDesktopBtn");
   const openOptionsLink = document.getElementById("openOptionsLink");
+  const apiKeyLabel = document.getElementById("apiKeyLabel");
+  const apiKeyDesc = document.getElementById("apiKeyDesc");
+  const popupStatusNotice = document.getElementById("popupStatusNotice");
   const langButtons = document.querySelectorAll(".lang-btn");
 
   let currentTab = null;
   let currentDomain = "";
   let capturFoxLoaderediaItems = [];
   let currentLang = "en";
+  let lastStatusJobs = null;
+
+  function showNotice(msg) {
+    if (!popupStatusNotice) return;
+    popupStatusNotice.textContent = msg;
+    popupStatusNotice.classList.remove("hidden");
+  }
+
+  function isActiveJobStatus(statusText) {
+    const s = String(statusText || "").toLowerCase();
+    return s.startsWith("downloading") || s.startsWith("starting") || s.startsWith("resuming") || s.startsWith("connecting") || s.startsWith("finalizing");
+  }
+
+  function renderStatsCard(jobs) {
+    const t = POPUP_I18N[currentLang] || POPUP_I18N.en;
+    const activeJobs = jobs.filter(j => isActiveJobStatus(j.status_text));
+    statsCard.classList.remove("hidden");
+    if (activeJobs.length > 0) {
+      statsTitle.textContent = t.statsTitleActive(activeJobs.length);
+      statsSub.textContent = t.statsSubActive;
+    } else {
+      statsTitle.textContent = t.statsTitleIdle;
+      statsSub.textContent = t.statsSubIdle(jobs.length);
+    }
+  }
 
   // Load persisted extension configurations
   const storage = await chrome.storage.local.get([
     "interceptEnabled",
     "snifferEnabled",
+    "linkDetectionEnabled",
     "excludedDomains",
     "extensionLang",
     "corePort",
@@ -171,10 +218,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   if (saveApiKeyBtn && apiKeyInput) {
     saveApiKeyBtn.addEventListener("click", async () => {
+      const t = POPUP_I18N[currentLang] || POPUP_I18N.en;
       const keyVal = apiKeyInput.value.trim();
       await chrome.storage.local.set({ apiKey: keyVal });
-      saveApiKeyBtn.textContent = "Saved!";
-      setTimeout(() => { saveApiKeyBtn.textContent = "Save"; }, 1500);
+      saveApiKeyBtn.textContent = t.savedBtn;
+      setTimeout(() => {
+        const cur = POPUP_I18N[currentLang] || POPUP_I18N.en;
+        saveApiKeyBtn.textContent = cur.saveBtn;
+      }, 1500);
       checkFoxLoaderStatus();
     });
   }
@@ -207,6 +258,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     currentLang = lang;
     const t = POPUP_I18N[lang] || POPUP_I18N.en;
     const isRtl = (lang === "fa" || lang === "ku");
+    document.documentElement.lang = lang === 'ku' ? 'ckb' : lang;
+    links.setLanguage(lang);
 
     if (container) {
       container.setAttribute("dir", isRtl ? "rtl" : "ltr");
@@ -228,37 +281,25 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (submitQuickUrlBtn) submitQuickUrlBtn.textContent = t.addBtn;
     if (openDesktopBtn) openDesktopBtn.textContent = t.openApp;
     if (openOptionsLink) openOptionsLink.textContent = t.options;
+    if (apiKeyLabel) apiKeyLabel.textContent = t.apiKeyLabel;
+    if (apiKeyDesc) apiKeyDesc.textContent = t.apiKeyDesc;
+    if (saveApiKeyBtn) saveApiKeyBtn.textContent = t.saveBtn;
 
-    // Update active style on language buttons
     langButtons.forEach(btn => {
-      const btnLang = btn.getAttribute("data-lang");
-      if (btnLang === lang) {
-        btn.classList.add("active");
-        btn.style.background = "#00B4D8";
-        btn.style.color = "#0F172A";
-        btn.style.fontWeight = "700";
-      } else {
-        btn.classList.remove("active");
-        btn.style.background = "transparent";
-        btn.style.color = "#94A3B8";
-        btn.style.fontWeight = "normal";
-      }
+      const isSelected = btn.getAttribute("data-lang") === lang;
+      btn.classList.toggle("active", isSelected);
+      btn.setAttribute("aria-pressed", String(isSelected));
     });
+
+    if (lastStatusJobs) {
+      statusPill.className = "status-pill online";
+      statusPill.querySelector(".status-text").textContent = t.connected;
+      renderStatsCard(lastStatusJobs);
+    }
 
     updateDomainButtonState();
     renderMediaList(capturFoxLoaderediaItems);
   }
-
-  // Language buttons event binding
-  langButtons.forEach(btn => {
-    btn.addEventListener("click", async () => {
-      const selected = btn.getAttribute("data-lang");
-      if (selected && POPUP_I18N[selected]) {
-        applyLanguage(selected);
-        await chrome.storage.local.set({ extensionLang: selected });
-      }
-    });
-  });
 
   // Query active browser tab
   try {
@@ -279,14 +320,28 @@ document.addEventListener("DOMContentLoaded", async () => {
     console.error("Failed to query active tab:", err);
   }
 
+  const links = await createLinkPanel(currentTab, storage);
+  langButtons.forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const selected = btn.dataset.lang;
+      if (selected && POPUP_I18N[selected]) {
+        applyLanguage(selected);
+        await chrome.storage.local.set({ extensionLang: selected });
+        await checkFoxLoaderStatus();
+      }
+    });
+  });
+
   function updateDomainButtonState() {
-    if (!currentDomain || toggleDomainExceptionBtn.disabled) return;
+    if (!currentDomain) return;
     const t = POPUP_I18N[currentLang] || POPUP_I18N.en;
-    const isExcluded = excludedDomains.includes(currentDomain);
+    const isExcluded = FoxLoaderLinks.excluded(currentDomain, excludedDomains);
+    const inherited = isExcluded && !excludedDomains.includes(currentDomain);
+    toggleDomainExceptionBtn.disabled = inherited;
     if (isExcluded) {
       toggleDomainExceptionBtn.textContent = t.excluded;
       toggleDomainExceptionBtn.classList.add("active");
-      toggleDomainExceptionBtn.title = t.excludeTitleActive;
+      toggleDomainExceptionBtn.title = inherited ? excludedDomains.find(domain => FoxLoaderLinks.excluded(currentDomain, [domain])) : t.excludeTitleActive;
     } else {
       toggleDomainExceptionBtn.textContent = t.excludeSite;
       toggleDomainExceptionBtn.classList.remove("active");
@@ -301,14 +356,6 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   snifferToggle.addEventListener("change", async () => {
     await chrome.storage.local.set({ snifferEnabled: snifferToggle.checked });
-    if (currentTab?.id) {
-      try {
-        await chrome.tabs.sendMessage(currentTab.id, {
-          action: "sniffer_toggle_updated",
-          enabled: snifferToggle.checked
-        });
-      } catch {}
-    }
   });
 
   toggleDomainExceptionBtn.addEventListener("click", async () => {
@@ -324,32 +371,29 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   // Query FoxLoader core daemon status
+  let statusRevision = 0;
   async function checkFoxLoaderStatus() {
+    const revision = ++statusRevision;
     const t = POPUP_I18N[currentLang] || POPUP_I18N.en;
     statusPill.className = "status-pill offline";
     statusPill.querySelector(".status-text").textContent = t.connecting;
 
     try {
       const authHeaders = await getAuthHeaders();
-      const response = await fetch(`${FoxLoader_CORE_URL}/status`, { method: "GET", headers: authHeaders });
+      const response = await fetch(`${FoxLoader_CORE_URL}/status`, { method: "GET", headers: authHeaders, signal: AbortSignal.timeout(5000) });
       if (response.ok) {
         const jobs = await response.json();
+        if (revision !== statusRevision) return;
+        lastStatusJobs = Array.isArray(jobs) ? jobs : [];
         statusPill.className = "status-pill online";
         statusPill.querySelector(".status-text").textContent = t.connected;
-
-        const activeJobs = jobs.filter(j => j.status_text === "Downloading");
-        statsCard.classList.remove("hidden");
-        if (activeJobs.length > 0) {
-          statsTitle.textContent = t.statsTitleActive(activeJobs.length);
-          statsSub.textContent = t.statsSubActive;
-        } else {
-          statsTitle.textContent = t.statsTitleIdle;
-          statsSub.textContent = t.statsSubIdle(jobs.length);
-        }
+        renderStatsCard(lastStatusJobs);
       } else {
         throw new Error("Core offline");
       }
     } catch {
+      if (revision !== statusRevision) return;
+      lastStatusJobs = null;
       statusPill.className = "status-pill offline";
       statusPill.querySelector(".status-text").textContent = t.offline;
       statsCard.classList.add("hidden");
@@ -376,19 +420,29 @@ document.addEventListener("DOMContentLoaded", async () => {
     const t = POPUP_I18N[currentLang] || POPUP_I18N.en;
     mediaCountBadge.textContent = items.length;
     if (items.length === 0) {
-      mediaList.innerHTML = `
-        <div class="empty-state">
-          <div class="empty-icon">🎬</div>
-          <div class="empty-text">${t.noMedia}</div>
-          <div class="empty-hint">${t.noMediaHint}</div>
-        </div>
-      `;
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+
+      const icon = document.createElement("div");
+      icon.className = "empty-icon";
+      icon.textContent = "🎬";
+
+      const textEl = document.createElement("div");
+      textEl.className = "empty-text";
+      textEl.textContent = t.noMedia;
+
+      const hintEl = document.createElement("div");
+      hintEl.className = "empty-hint";
+      hintEl.textContent = t.noMediaHint;
+
+      empty.append(icon, textEl, hintEl);
+      mediaList.replaceChildren(empty);
       downloadAllMediaContainer.classList.add("hidden");
       return;
     }
 
     downloadAllMediaContainer.classList.remove("hidden");
-    mediaList.innerHTML = "";
+    mediaList.replaceChildren();
 
     items.forEach((item, index) => {
       const el = document.createElement("div");
@@ -396,22 +450,44 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       const ext = item.ext || "mp4";
       const tagClass = ext.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const tagLabel = item.kind === "stream" ? `${item.streamType || ext.toUpperCase()} STREAM` : ext.toUpperCase();
+      const titleText = item.title || (item.kind === "stream" ? "Media Playlist" : "Video Stream");
 
-      el.innerHTML = `
-        <div class="media-info">
-          <div class="media-name" title="${item.title || item.url}">${item.title || "Video Stream"}</div>
-          <div class="media-tags">
-            <span class="media-tag ${tagClass}">${ext.toUpperCase()}</span>
-            ${item.size ? `<span class="media-size">${item.size}</span>` : ""}
-          </div>
-        </div>
-        <button class="btn-download-sm" data-index="${index}">${t.download}</button>
-      `;
+      const info = document.createElement("div");
+      info.className = "media-info";
 
-      el.querySelector(".btn-download-sm").addEventListener("click", () => {
+      const nameEl = document.createElement("div");
+      nameEl.className = "media-name";
+      nameEl.title = item.title || item.url || "";
+      nameEl.textContent = titleText;
+
+      const tagsEl = document.createElement("div");
+      tagsEl.className = "media-tags";
+
+      const tagEl = document.createElement("span");
+      tagEl.className = tagClass ? `media-tag ${tagClass}` : "media-tag";
+      tagEl.textContent = tagLabel;
+      tagsEl.appendChild(tagEl);
+
+      if (item.size) {
+        const sizeEl = document.createElement("span");
+        sizeEl.className = "media-size";
+        sizeEl.textContent = String(item.size);
+        tagsEl.appendChild(sizeEl);
+      }
+
+      info.append(nameEl, tagsEl);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-download-sm";
+      btn.dataset.index = String(index);
+      btn.textContent = t.download;
+      btn.addEventListener("click", () => {
         downloadSingleMedia(item);
       });
 
+      el.append(info, btn);
       mediaList.appendChild(el);
     });
   }
@@ -419,14 +495,19 @@ document.addEventListener("DOMContentLoaded", async () => {
   async function downloadSingleMedia(item) {
     try {
       const authHeaders = await getAuthHeaders();
-      await fetch(`${FoxLoader_CORE_URL}/add_interactive`, {
+      const res = await fetch(`${FoxLoader_CORE_URL}/add_interactive`, {
         method: "POST",
         headers: authHeaders,
         body: JSON.stringify({
           url: item.url,
           file_name: item.title ? `${item.title}.${item.ext || "mp4"}` : "video.mp4"
-        })
+        }),
+        signal: AbortSignal.timeout(5000)
       });
+      if (!res.ok) {
+        alert(`FoxLoader rejected the request (HTTP ${res.status}).`);
+        return;
+      }
       window.close();
     } catch {
       alert("Failed to send download to FoxLoader. Ensure desktop app is running.");
@@ -440,16 +521,21 @@ document.addEventListener("DOMContentLoaded", async () => {
       file_name: item.title ? `${item.title}.${item.ext || "mp4"}` : "media_download",
       save_path: "",
       start_immediately: true,
-      queue: "Main Queue"
+      queue: "main"
     }));
 
     try {
       const authHeaders = await getAuthHeaders();
-      await fetch(`${FoxLoader_CORE_URL}/batch_add`, {
+      const res = await fetch(`${FoxLoader_CORE_URL}/batch_add`, {
         method: "POST",
         headers: authHeaders,
-        body: JSON.stringify({ items: batch })
+        body: JSON.stringify({ items: batch }),
+        signal: AbortSignal.timeout(5000)
       });
+      if (!res.ok) {
+        alert(`FoxLoader rejected batch media (HTTP ${res.status}).`);
+        return;
+      }
       window.close();
     } catch {
       alert("Failed to add batch media to FoxLoader.");
@@ -527,18 +613,26 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   openOptionsLink.addEventListener("click", (e) => {
     e.preventDefault();
-    chrome.tabs.create({ url: `${FoxLoader_CORE_URL}/status` });
+    const t = POPUP_I18N[currentLang] || POPUP_I18N.en;
+    showNotice(t.optionsHint);
+    if (apiKeyInput) apiKeyInput.focus();
   });
 
   openDesktopBtn.addEventListener("click", async () => {
-    try {
-      const authHeaders = await getAuthHeaders();
-      await fetch(`${FoxLoader_CORE_URL}/status`, { headers: authHeaders });
-    } catch {}
+    await checkFoxLoaderStatus();
+    if (lastStatusJobs) {
+      const t = POPUP_I18N[currentLang] || POPUP_I18N.en;
+      showNotice(t.statusRefreshed(FoxLoaderCorePort));
+    }
   });
 
   // Initialize language and load states
   applyLanguage(currentLang);
-  await checkFoxLoaderStatus();
-  await loadCapturFoxLoaderedia();
+  chrome.runtime.onMessage.addListener((msg, sender) => {
+    if (msg.action === 'discovery_updated' && currentTab?.id === sender.tab?.id) {
+      links.refresh();
+      if (msg.mediaChanged) loadCapturFoxLoaderedia();
+    }
+  });
+  await Promise.all([checkFoxLoaderStatus(), loadCapturFoxLoaderedia(), links.refresh()]);
 });

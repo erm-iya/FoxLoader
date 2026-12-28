@@ -161,7 +161,7 @@
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
-                                <TextBox x:Name="DefaultPathBox" Header="Default Download Folder" Margin="0,0,8,0"/>
+                                <TextBox x:Name="DefaultPathBox" FlowDirection="LeftToRight" Header="Default Download Folder" Margin="0,0,8,0"/>
                                 <Button Content="Browse..." Grid.Column="1" VerticalAlignment="Bottom" Height="32" Click="BrowsePath_Click"/>
                             </Grid>
 
@@ -215,7 +215,7 @@
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Text="Compressed:" VerticalAlignment="Center" FontWeight="Medium"/>
-                                    <TextBox x:Name="CatCompressedPathBox" Grid.Column="1" Margin="0,0,8,0"/>
+                                    <TextBox x:Name="CatCompressedPathBox" FlowDirection="LeftToRight" Grid.Column="1" Margin="0,0,8,0"/>
                                     <Button Content="..." Grid.Column="2" Tag="Compressed" Click="BrowseCategoryPath_Click"/>
                                 </Grid>
                                 <Grid>
@@ -225,7 +225,7 @@
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Text="Documents:" VerticalAlignment="Center" FontWeight="Medium"/>
-                                    <TextBox x:Name="CatDocumentsPathBox" Grid.Column="1" Margin="0,0,8,0"/>
+                                    <TextBox x:Name="CatDocumentsPathBox" FlowDirection="LeftToRight" Grid.Column="1" Margin="0,0,8,0"/>
                                     <Button Content="..." Grid.Column="2" Tag="Documents" Click="BrowseCategoryPath_Click"/>
                                 </Grid>
                                 <Grid>
@@ -235,7 +235,7 @@
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Text="Music:" VerticalAlignment="Center" FontWeight="Medium"/>
-                                    <TextBox x:Name="CatMusicPathBox" Grid.Column="1" Margin="0,0,8,0"/>
+                                    <TextBox x:Name="CatMusicPathBox" FlowDirection="LeftToRight" Grid.Column="1" Margin="0,0,8,0"/>
                                     <Button Content="..." Grid.Column="2" Tag="Music" Click="BrowseCategoryPath_Click"/>
                                 </Grid>
                                 <Grid>
@@ -245,7 +245,7 @@
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Text="Programs:" VerticalAlignment="Center" FontWeight="Medium"/>
-                                    <TextBox x:Name="CatProgramsPathBox" Grid.Column="1" Margin="0,0,8,0"/>
+                                    <TextBox x:Name="CatProgramsPathBox" FlowDirection="LeftToRight" Grid.Column="1" Margin="0,0,8,0"/>
                                     <Button Content="..." Grid.Column="2" Tag="Programs" Click="BrowseCategoryPath_Click"/>
                                 </Grid>
                                 <Grid>
@@ -255,7 +255,7 @@
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Text="Video:" VerticalAlignment="Center" FontWeight="Medium"/>
-                                    <TextBox x:Name="CatVideoPathBox" Grid.Column="1" Margin="0,0,8,0"/>
+                                    <TextBox x:Name="CatVideoPathBox" FlowDirection="LeftToRight" Grid.Column="1" Margin="0,0,8,0"/>
                                     <Button Content="..." Grid.Column="2" Tag="Video" Click="BrowseCategoryPath_Click"/>
                                 </Grid>
                             </StackPanel>
@@ -321,7 +321,7 @@
                                     <ComboBoxItem Content="HTTPS"/>
                                     <ComboBoxItem Content="SOCKS5"/>
                                 </ComboBox>
-                                <TextBox x:Name="ProxyHostBox" Header="Proxy Server" PlaceholderText="127.0.0.1" Width="250"/>
+                                <TextBox x:Name="ProxyHostBox" FlowDirection="LeftToRight" Header="Proxy Server" PlaceholderText="127.0.0.1" Width="250"/>
                                 <NumberBox x:Name="ProxyPortBox" Header="Port" Value="8080" Width="100"/>
                             </StackPanel>
 
@@ -378,7 +378,7 @@
                                         <ColumnDefinition Width="Auto"/>
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
-                                    <TextBox x:Name="ExtensionPathBox" Margin="0,0,8,0" IsReadOnly="False" PlaceholderText="Select extension folder..."/>
+                                    <TextBox x:Name="ExtensionPathBox" FlowDirection="LeftToRight" Margin="0,0,8,0" IsReadOnly="False" PlaceholderText="Select extension folder..."/>
                                     <Button Content="Browse..." Grid.Column="1" Click="BrowseExtensionPath_Click" Margin="0,0,8,0"/>
                                     <Button Content="Open Folder" Grid.Column="2" Style="{ThemeResource AccentButtonStyle}" Click="OpenExtensionFolder_Click"/>
                                 </Grid>

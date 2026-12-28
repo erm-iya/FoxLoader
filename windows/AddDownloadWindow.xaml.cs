@@ -11,7 +11,9 @@ using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
+using ErmiyaDesktop.Localization;
 
 namespace ErmiyaDesktop
 {
@@ -35,8 +37,11 @@ namespace ErmiyaDesktop
         private const uint SWP_NOMOVE = 0x0002;
         private const uint SWP_SHOWWINDOW = 0x0040;
 
-        private readonly string _defaultBasePath;
+        private AppSettingsModel _settings = new();
         private bool _isManualPathChange = false;
+        private int _probeVersion = 0;
+        private CancellationTokenSource? _probeCts;
+        private bool _suppressUrlEvents = false;
 
         private string? _duplicateFilePath;
         private string? _previousVersionFilePath;
@@ -103,10 +108,14 @@ namespace ErmiyaDesktop
 
             // Inherit theme from ThemeManager
             ThemeManager.ApplyToElement(this.Content as FrameworkElement);
+            LanguageManager.Instance.LanguageChanged += OnLanguageChanged;
+            ApplyLanguage();
 
-            _defaultBasePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "FoxLoader");
+            _settings = SettingsStorage.LoadFromDisk();
 
+            _suppressUrlEvents = true;
             UrlTextBox.Text = url ?? string.Empty;
+            _suppressUrlEvents = false;
 
             if (string.IsNullOrWhiteSpace(fileName) && !string.IsNullOrWhiteSpace(url))
             {
@@ -129,89 +138,199 @@ namespace ErmiyaDesktop
 
             FileNameTextBox.Text = fileName;
             AutoSelectCategory(fileName);
+            _ = PopulateDynamicQueuesAsync();
+
+            this.Closed += (s, e) =>
+            {
+                _probeCts?.Cancel();
+                _probeCts?.Dispose();
+                _probeCts = null;
+                LanguageManager.Instance.LanguageChanged -= OnLanguageChanged;
+            };
 
             if (!string.IsNullOrWhiteSpace(url))
             {
-                CheckFileDetailsAsync(url);
-                RunSmartIntelligenceAsync(url, fileName);
+                StartProbeForUrl(url, fileName, debounce: false);
             }
             else
             {
-                if (DetectProgressRing != null)
-                {
-                    DetectProgressRing.IsActive = false;
-                    DetectProgressRing.Visibility = Visibility.Collapsed;
-                }
+                ResetProbeUi();
                 if (FileStatusBadge != null)
                 {
-                    FileStatusBadge.Text = "Please enter download address";
+                    FileStatusBadge.Text = LanguageManager.Instance.Get("Msg_InvalidUrl", "Please enter a valid http:// or https:// URL.");
                 }
             }
         }
 
-        private async void RunSmartIntelligenceAsync(string url, string fileName)
+        private void OnLanguageChanged(object? sender, EventArgs e)
+        {
+            DispatcherQueue.TryEnqueue(ApplyLanguage);
+        }
+
+        private void ApplyLanguage()
+        {
+            var lm = LanguageManager.Instance;
+            if (this.Content is FrameworkElement root)
+            {
+                root.FlowDirection = lm.CurrentFlowDirection;
+            }
+            Title = lm.Get("Add_Title", "Download File Info");
+            if (AddTitleText != null) AddTitleText.Text = lm.Get("Add_Title", "Download File Info");
+            if (UrlTextBox != null) UrlTextBox.Header = lm.Get("Add_Address", "Address");
+            if (FileNameTextBox != null) FileNameTextBox.Header = lm.Get("Add_FileName", "File Name");
+            if (CategoryComboBox != null) CategoryComboBox.Header = lm.Get("Add_Category", "Category");
+            if (SavePathTextBox != null) SavePathTextBox.Header = lm.Get("Add_SaveTo", "Save to");
+            if (QueueComboBox != null) QueueComboBox.Header = lm.Get("Add_Queue", "Queue");
+            if (StartNowCheckBox != null) StartNowCheckBox.Content = lm.Get("Add_StartNow", "Start download immediately");
+            if (DownloadLaterBtn != null) DownloadLaterBtn.Content = lm.Get("Add_DownloadLater", "Download Later");
+            if (StartDownloadBtn != null) StartDownloadBtn.Content = lm.Get("Add_StartDownload", "Start Download");
+            if (CancelBtn != null) CancelBtn.Content = lm.Get("Add_Cancel", "Cancel");
+        }
+
+        private void ResetProbeUi()
+        {
+            _duplicateFilePath = null;
+            _previousVersionFilePath = null;
+            _multiPartInfo = null;
+            _seriesInfo = null;
+
+            if (DuplicateCard != null) DuplicateCard.Visibility = Visibility.Collapsed;
+            if (PreviousVersionCard != null) PreviousVersionCard.Visibility = Visibility.Collapsed;
+            if (MultiPartCard != null) MultiPartCard.Visibility = Visibility.Collapsed;
+            if (SeriesCard != null) SeriesCard.Visibility = Visibility.Collapsed;
+            if (FileSizeText != null) FileSizeText.Text = "Unknown";
+            if (ResumeSupportText != null) ResumeSupportText.Text = "Unknown";
+            if (DetectProgressRing != null)
+            {
+                DetectProgressRing.IsActive = false;
+                DetectProgressRing.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void StartProbeForUrl(string url, string fileName, bool debounce)
+        {
+            _probeCts?.Cancel();
+            _probeCts?.Dispose();
+            var cts = new CancellationTokenSource();
+            _probeCts = cts;
+            int version = ++_probeVersion;
+
+            ResetProbeUi();
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var parsed) ||
+                (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps))
+            {
+                if (FileStatusBadge != null) FileStatusBadge.Text = LanguageManager.Instance.Get("Msg_InvalidUrl", "Please enter a valid http:// or https:// URL.");
+                return;
+            }
+
+            if (DetectProgressRing != null)
+            {
+                DetectProgressRing.IsActive = true;
+                DetectProgressRing.Visibility = Visibility.Visible;
+            }
+            if (FileStatusBadge != null) FileStatusBadge.Text = "Connecting to server...";
+
+            _ = RunProbePipelineAsync(url, fileName, version, debounce, cts.Token);
+        }
+
+        private async Task RunProbePipelineAsync(string url, string fileName, int version, bool debounce, CancellationToken ct)
         {
             try
             {
-                // Fetch existing downloads from core to check duplicates and previous versions
+                if (debounce) await Task.Delay(300, ct);
+                if (version != _probeVersion || ct.IsCancellationRequested) return;
+                await CheckFileDetailsAsync(url, version, ct);
+                if (version != _probeVersion || ct.IsCancellationRequested) return;
+                await RunSmartIntelligenceAsync(url, fileName, version, ct);
+            }
+            catch (OperationCanceledException) { }
+        }
+
+        private async Task RunSmartIntelligenceAsync(string url, string fileName, int version, CancellationToken ct)
+        {
+            try
+            {
                 List<JobStatus>? existingJobs = null;
                 try
                 {
                     using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
-                    var res = await client.GetAsync($"{FoxLoaderConfig.BaseUrl}/status");
+                    var res = await client.GetAsync($"{FoxLoaderConfig.BaseUrl}/status", ct);
                     if (res.IsSuccessStatusCode)
                     {
-                        var json = await res.Content.ReadAsStringAsync();
+                        var json = await res.Content.ReadAsStringAsync(ct);
                         existingJobs = JsonSerializer.Deserialize<List<JobStatus>>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
                     }
                 }
                 catch { }
 
-                var analysis = await SmartDownloadIntelligence.AnalyzeAsync(url, fileName, existingJobs);
+                if (version != _probeVersion || ct.IsCancellationRequested) return;
 
-                // 1. Duplicate Detection Card
+                var analysis = await SmartDownloadIntelligence.AnalyzeAsync(url, fileName, existingJobs, ct);
+                if (version != _probeVersion || ct.IsCancellationRequested) return;
+
                 if (analysis.Duplicate.IsDuplicate)
                 {
                     _duplicateFilePath = analysis.Duplicate.ExistingFilePath;
-                    DuplicateDescText.Text = $"You already downloaded this file on {analysis.Duplicate.DownloadedDate} in:\n{analysis.Duplicate.ExistingFilePath}";
+                    DuplicateDescText.Text = analysis.Duplicate.ExistsOnDisk
+                        ? $"You already downloaded this file on {analysis.Duplicate.DownloadedDate} in:\n{analysis.Duplicate.ExistingFilePath}"
+                        : $"This file was previously recorded ({analysis.Duplicate.DownloadedDate}), but is no longer present at:\n{analysis.Duplicate.ExistingFilePath}";
+                    if (OpenExistingFileBtn != null)
+                    {
+                        OpenExistingFileBtn.IsEnabled = analysis.Duplicate.ExistsOnDisk;
+                        OpenExistingFileBtn.Visibility = analysis.Duplicate.ExistsOnDisk ? Visibility.Visible : Visibility.Collapsed;
+                    }
+                    if (OpenFolderBtn != null)
+                    {
+                        var dir = Path.GetDirectoryName(analysis.Duplicate.ExistingFilePath);
+                        OpenFolderBtn.IsEnabled = analysis.Duplicate.ExistsOnDisk || (!string.IsNullOrEmpty(dir) && Directory.Exists(dir));
+                    }
                     DuplicateCard.Visibility = Visibility.Visible;
                 }
 
-                // 2. Previous App Version Card
                 if (analysis.PreviousVersion.HasPreviousVersion)
                 {
                     _previousVersionFilePath = analysis.PreviousVersion.PreviousFilePath;
                     PrevVerTitleText.Text = $"Previous Version Found ({analysis.PreviousVersion.AppName})";
                     PrevVerDescText.Text = $"Found older version ({analysis.PreviousVersion.PreviousVersion}) from {analysis.PreviousVersion.DownloadedDate} in:\n{analysis.PreviousVersion.PreviousFilePath}\nThis download will be {analysis.PreviousVersion.CurrentVersion}.";
+                    if (OpenOldVerFolderBtn != null)
+                    {
+                        var oldDir = Path.GetDirectoryName(analysis.PreviousVersion.PreviousFilePath);
+                        OpenOldVerFolderBtn.IsEnabled = analysis.PreviousVersion.ExistsOnDisk || (!string.IsNullOrEmpty(oldDir) && Directory.Exists(oldDir));
+                    }
                     PreviousVersionCard.Visibility = Visibility.Visible;
                 }
 
-                // 3. Multi-Part Archive Card
                 if (analysis.MultiPart.IsMultiPart && analysis.MultiPart.AvailableParts.Count > 0)
                 {
                     _multiPartInfo = analysis.MultiPart;
                     MultiPartTitleText.Text = $"Multi-Part Archive ({analysis.MultiPart.AvailableParts.Count} Parts Found)";
-                    MultiPartDescText.Text = $"Detected part {analysis.MultiPart.CurrentPart} • Total parts available on server: {analysis.MultiPart.AvailableParts.Count}";
+                    var missingText = analysis.MultiPart.MissingPartNumbers.Count > 0
+                        ? $" • Missing: {string.Join(", ", analysis.MultiPart.MissingPartNumbers.Select(n => $"#{n}"))}"
+                        : string.Empty;
+                    var capText = analysis.MultiPart.HasMorePossible ? " • Discovery capped; more parts may exist" : string.Empty;
+                    MultiPartDescText.Text = $"Detected part {analysis.MultiPart.CurrentPart} • Found {analysis.MultiPart.AvailableParts.Count} part(s){missingText}{capText}";
                     PartsListView.ItemsSource = analysis.MultiPart.AvailableParts;
                     MultiPartCard.Visibility = Visibility.Visible;
                 }
 
-                // 4. TV Series Season & Episode Card
                 if (analysis.Series.IsSeries)
                 {
                     _seriesInfo = analysis.Series;
                     SeriesTitleText.Text = $"TV Series: {analysis.Series.SeriesTitle} - Season {analysis.Series.Season:D2}, Episode {analysis.Series.Episode:D2}";
                     SeriesSubtitleText.Text = $"Quality: {analysis.Series.Quality} • Codec: {analysis.Series.Codec}";
-                    
-                    // Auto-route to specific series season directory
-                    CategoryComboBox.SelectedIndex = 5; // Video
-                    SavePathTextBox.Text = analysis.Series.SuggestedFolder;
+
+                    if (!_isManualPathChange)
+                    {
+                        CategoryComboBox.SelectedIndex = 5;
+                        SavePathTextBox.Text = analysis.Series.SuggestedFolder;
+                    }
 
                     SeriesStartEpBox.Value = 1;
                     SeriesEndEpBox.Value = Math.Max(10, analysis.Series.Episode);
                     SeriesCard.Visibility = Visibility.Visible;
                 }
             }
+            catch (OperationCanceledException) { }
             catch (Exception ex)
             {
                 Debug.WriteLine($"Intelligence error: {ex}");
@@ -313,9 +432,11 @@ namespace ErmiyaDesktop
         {
             try
             {
-                using var client = new HttpClient();
-                string savePath = SavePathTextBox?.Text ?? _defaultBasePath;
-                string queue = QueueComboBox?.SelectedItem is ComboBoxItem cbi ? cbi.Content?.ToString() ?? "Main Queue" : "Main Queue";
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+                string savePath = PathResolver.ResolveDownloadDirectory(_settings, SavePathTextBox?.Text, null, FileNameTextBox?.Text);
+                string queue = QueueComboBox?.SelectedItem is ComboBoxItem cbi
+                    ? (cbi.Tag as string ?? cbi.Content?.ToString() ?? "main")
+                    : "main";
 
                 var items = parts.Select(p => new
                 {
@@ -327,45 +448,58 @@ namespace ErmiyaDesktop
                 }).ToList();
 
                 var content = new StringContent(JsonSerializer.Serialize(new { items }), Encoding.UTF8, "application/json");
-                await client.PostAsync($"{FoxLoaderConfig.BaseUrl}/batch_add", content);
+                var res = await client.PostAsync($"{FoxLoaderConfig.BaseUrl}/batch_add", content);
+                if (!res.IsSuccessStatusCode)
+                {
+                    if (FileStatusBadge != null) FileStatusBadge.Text = $"Failed to add parts (HTTP {(int)res.StatusCode}).";
+                    return;
+                }
+                this.Close();
             }
-            catch { }
-
-            this.Close();
+            catch (Exception ex)
+            {
+                if (FileStatusBadge != null) FileStatusBadge.Text = $"Failed to add parts: {ex.Message}";
+            }
         }
 
         private async void DownloadSeriesEpisodesBtn_Click(object sender, RoutedEventArgs e)
         {
-            if (_seriesInfo != null)
+            if (_seriesInfo == null) return;
+
+            int start = (int)SeriesStartEpBox.Value;
+            int end = (int)SeriesEndEpBox.Value;
+            var episodes = SmartDownloadIntelligence.GenerateEpisodeBatch(_seriesInfo, start, end);
+            if (episodes.Count == 0) return;
+
+            try
             {
-                int start = (int)SeriesStartEpBox.Value;
-                int end = (int)SeriesEndEpBox.Value;
-                var episodes = SmartDownloadIntelligence.GenerateEpisodeBatch(_seriesInfo, start, end);
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+                string savePath = PathResolver.ResolveDownloadDirectory(_settings, SavePathTextBox?.Text, "Video", null);
+                string queue = QueueComboBox?.SelectedItem is ComboBoxItem cbi
+                    ? (cbi.Tag as string ?? cbi.Content?.ToString() ?? "main")
+                    : "main";
 
-                if (episodes.Count > 0)
+                var items = episodes.Select(ep => new
                 {
-                    try
-                    {
-                        using var client = new HttpClient();
-                        string savePath = SavePathTextBox?.Text ?? _seriesInfo.SuggestedFolder;
-                        string queue = QueueComboBox?.SelectedItem is ComboBoxItem cbi ? cbi.Content?.ToString() ?? "Main Queue" : "Main Queue";
+                    url = ep.Url,
+                    file_name = ep.FileName,
+                    save_path = savePath,
+                    start_immediately = StartNowCheckBox?.IsChecked ?? true,
+                    queue = queue
+                }).ToList();
 
-                        var items = episodes.Select(ep => new
-                        {
-                            url = ep.Url,
-                            file_name = ep.FileName,
-                            save_path = savePath,
-                            start_immediately = StartNowCheckBox?.IsChecked ?? true,
-                            queue = queue
-                        }).ToList();
-
-                        var content = new StringContent(JsonSerializer.Serialize(new { items }), Encoding.UTF8, "application/json");
-                        await client.PostAsync($"{FoxLoaderConfig.BaseUrl}/batch_add", content);
-                    }
-                    catch { }
-
-                    this.Close();
+                var content = new StringContent(JsonSerializer.Serialize(new { items }), Encoding.UTF8, "application/json");
+                var res = await client.PostAsync($"{FoxLoaderConfig.BaseUrl}/batch_add", content);
+                if (!res.IsSuccessStatusCode)
+                {
+                    if (FileStatusBadge != null) FileStatusBadge.Text = $"Failed to add episodes (HTTP {(int)res.StatusCode}).";
+                    return;
                 }
+                this.Close();
+            }
+            catch (Exception ex)
+            {
+                if (FileStatusBadge != null) FileStatusBadge.Text = $"Failed to add episodes: {ex.Message}";
             }
         }
 
@@ -424,22 +558,8 @@ namespace ErmiyaDesktop
         {
             if (_isManualPathChange || SavePathTextBox == null || CategoryComboBox == null) return;
 
-            if (CategoryComboBox.SelectedItem is ComboBoxItem item)
-            {
-                string category = item.Content?.ToString() ?? "General";
-                if (category == "General")
-                {
-                    SavePathTextBox.Text = _defaultBasePath;
-                }
-                else
-                {
-                    SavePathTextBox.Text = Path.Combine(_defaultBasePath, category);
-                }
-            }
-            else
-            {
-                SavePathTextBox.Text = _defaultBasePath;
-            }
+            string category = (CategoryComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "General";
+            SavePathTextBox.Text = PathResolver.ResolveCategoryFolder(_settings, category);
         }
 
         private void CategoryComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -449,27 +569,25 @@ namespace ErmiyaDesktop
 
         private void UrlTextBox_TextChanged(object sender, TextChangedEventArgs e)
         {
-            if (UrlTextBox == null || FileNameTextBox == null) return;
+            if (_suppressUrlEvents || UrlTextBox == null || FileNameTextBox == null) return;
 
-            if (string.IsNullOrWhiteSpace(FileNameTextBox.Text) || FileNameTextBox.Text == "downloaded_file")
+            string nextUrl = UrlTextBox.Text?.Trim() ?? string.Empty;
+            string inferredName = FileNameTextBox.Text;
+            if (Uri.TryCreate(nextUrl, UriKind.Absolute, out var uri))
             {
-                try
+                var fn = Path.GetFileName(uri.LocalPath);
+                if (!string.IsNullOrWhiteSpace(fn))
                 {
-                    if (Uri.TryCreate(UrlTextBox.Text, UriKind.Absolute, out var uri))
-                    {
-                        var fn = Path.GetFileName(uri.LocalPath);
-                        if (!string.IsNullOrWhiteSpace(fn))
-                        {
-                            FileNameTextBox.Text = Uri.UnescapeDataString(fn);
-                            AutoSelectCategory(fn);
-                        }
-                    }
+                    inferredName = Uri.UnescapeDataString(fn);
+                    FileNameTextBox.Text = inferredName;
+                    AutoSelectCategory(inferredName);
                 }
-                catch { }
             }
+
+            StartProbeForUrl(nextUrl, inferredName, debounce: true);
         }
 
-        private async void CheckFileDetailsAsync(string url)
+        private async Task CheckFileDetailsAsync(string url, int version, CancellationToken ct)
         {
             try
             {
@@ -479,7 +597,8 @@ namespace ErmiyaDesktop
                 client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) FoxLoader/1.0");
 
                 using var req = new HttpRequestMessage(HttpMethod.Head, url);
-                var resp = await client.SendAsync(req);
+                var resp = await client.SendAsync(req, ct);
+                if (version != _probeVersion || ct.IsCancellationRequested) return;
 
                 if (DetectProgressRing != null)
                 {
@@ -492,7 +611,7 @@ namespace ErmiyaDesktop
                     if (resp.Content.Headers.ContentLength.HasValue)
                     {
                         long bytes = resp.Content.Headers.ContentLength.Value;
-                        string sizeStr = FormatBytes(bytes);
+                        string sizeStr = PathResolver.FormatBytes((ulong)Math.Max(0, bytes));
                         if (FileSizeText != null) FileSizeText.Text = sizeStr;
                         if (FileStatusBadge != null) FileStatusBadge.Text = $"Ready to download ({sizeStr})";
                     }
@@ -525,8 +644,10 @@ namespace ErmiyaDesktop
                     if (FileStatusBadge != null) FileStatusBadge.Text = $"Server status: {(int)resp.StatusCode}";
                 }
             }
+            catch (OperationCanceledException) { }
             catch (Exception)
             {
+                if (version != _probeVersion || ct.IsCancellationRequested) return;
                 if (DetectProgressRing != null)
                 {
                     DetectProgressRing.IsActive = false;
@@ -574,26 +695,88 @@ namespace ErmiyaDesktop
             await SubmitDownloadAsync(StartNowCheckBox?.IsChecked ?? true);
         }
 
-        private async Task SubmitDownloadAsync(bool startImmediately)
+        private async Task PopulateDynamicQueuesAsync()
         {
+            if (QueueComboBox == null) return;
+            List<QueueConfigModel>? queues = null;
             try
             {
-                using var client = new HttpClient();
-                var payload = new
+                using var client = new HttpClient { Timeout = TimeSpan.FromMilliseconds(1500) };
+                var res = await client.GetAsync($"{FoxLoaderConfig.BaseUrl}/queues");
+                if (res.IsSuccessStatusCode)
                 {
-                    url = UrlTextBox?.Text ?? string.Empty,
-                    file_name = FileNameTextBox?.Text ?? string.Empty,
-                    save_path = SavePathTextBox?.Text ?? _defaultBasePath,
-                    start_immediately = startImmediately,
-                    queue = QueueComboBox?.SelectedItem is ComboBoxItem cbi ? cbi.Content?.ToString() ?? "Main Queue" : "Main Queue"
-                };
-
-                var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                await client.PostAsync($"{FoxLoaderConfig.BaseUrl}/add", content);
+                    var json = await res.Content.ReadAsStringAsync();
+                    queues = JsonSerializer.Deserialize<List<QueueConfigModel>>(json, new JsonSerializerOptions
+                    {
+                        PropertyNameCaseInsensitive = true
+                    });
+                }
             }
             catch { }
 
-            this.Close();
+            queues ??= SettingsStorage.LoadFromDisk().Queues;
+            if (queues == null || queues.Count == 0) return;
+
+            QueueComboBox.Items.Clear();
+            foreach (var q in queues)
+            {
+                QueueComboBox.Items.Add(new ComboBoxItem
+                {
+                    Content = string.IsNullOrWhiteSpace(q.Name) ? q.Id : q.Name,
+                    Tag = q.Id
+                });
+            }
+            QueueComboBox.SelectedIndex = 0;
+        }
+
+        private async Task SubmitDownloadAsync(bool startImmediately)
+        {
+            var url = UrlTextBox?.Text?.Trim() ?? string.Empty;
+            var fileName = FileNameTextBox?.Text?.Trim() ?? string.Empty;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                if (FileStatusBadge != null) FileStatusBadge.Text = LanguageManager.Instance.Get("Msg_InvalidUrl", "Please enter a valid http:// or https:// URL.");
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                if (FileStatusBadge != null) FileStatusBadge.Text = LanguageManager.Instance.Get("Msg_EmptyFileName", "File name cannot be empty.");
+                return;
+            }
+
+            try
+            {
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+                string queueId = QueueComboBox?.SelectedItem is ComboBoxItem cbi
+                    ? (cbi.Tag as string ?? cbi.Content?.ToString() ?? "main")
+                    : "main";
+                string category = (CategoryComboBox?.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "General";
+                string savePath = PathResolver.ResolveDownloadDirectory(_settings, SavePathTextBox?.Text, category, fileName);
+
+                var payload = new
+                {
+                    url = url,
+                    file_name = fileName,
+                    save_path = savePath,
+                    start_immediately = startImmediately,
+                    queue = queueId
+                };
+
+                var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                var res = await client.PostAsync($"{FoxLoaderConfig.BaseUrl}/add", content);
+                if (!res.IsSuccessStatusCode)
+                {
+                    if (FileStatusBadge != null) FileStatusBadge.Text = $"Download rejected by core (HTTP {(int)res.StatusCode}).";
+                    return;
+                }
+
+                this.Close();
+            }
+            catch (Exception ex)
+            {
+                if (FileStatusBadge != null) FileStatusBadge.Text = $"Could not reach FoxLoader core: {ex.Message}";
+            }
         }
 
         private void CancelButton_Click(object sender, RoutedEventArgs e)

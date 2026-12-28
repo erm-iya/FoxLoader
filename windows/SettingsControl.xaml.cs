@@ -20,6 +20,8 @@ namespace ErmiyaDesktop
         private AppSettingsModel _currentSettings = new();
         private string _activeQueueId = "main";
         private bool _isInitialized = false;
+        private string _savedTheme = "System Settings";
+        private string _savedLanguage = "en";
 
         public SettingsControl()
         {
@@ -62,7 +64,8 @@ namespace ErmiyaDesktop
             if (!_isInitialized) return;
             if (LanguageComboBox.SelectedItem is ComboBoxItem item && item.Tag is string tag)
             {
-                LanguageManager.Instance.SetLanguage(tag);
+                // Preview only; do not persist until Save is clicked (S04).
+                LanguageManager.Instance.PreviewLanguage(tag);
                 if (_currentSettings?.Ui != null)
                 {
                     _currentSettings.Ui.Language = tag;
@@ -75,7 +78,8 @@ namespace ErmiyaDesktop
             if (!_isInitialized) return;
             if (ThemeComboBox.SelectedItem is ComboBoxItem item && item.Content is string themeName)
             {
-                ThemeManager.ApplyTheme(themeName);
+                // Preview only; do not persist until Save is clicked (S04).
+                ThemeManager.PreviewTheme(themeName);
                 if (_currentSettings?.Ui != null)
                 {
                     _currentSettings.Ui.Theme = themeName;
@@ -162,6 +166,8 @@ namespace ErmiyaDesktop
             try
             {
                 SaveNotification.IsOpen = false;
+                _savedTheme = ThemeManager.SavedTheme;
+                _savedLanguage = LanguageManager.Instance.SavedLanguage;
 
                 // 1. Instantly load persistent settings from disk as reliable baseline
                 var localSettings = SettingsStorage.LoadFromDisk();
@@ -243,7 +249,8 @@ namespace ErmiyaDesktop
             SpeedLimiterToggle.IsOn = s.SpeedLimiter.Enabled;
             SpeedLimitBox.Value = s.SpeedLimiter.GlobalSpeedLimit / 1024.0;
 
-            // Queues
+            // Queues (dynamically populated from configured queues)
+            PopulateQueueSelector(s.Queues);
             PopulateQueueFields(_activeQueueId);
 
             // Network
@@ -285,14 +292,11 @@ namespace ErmiyaDesktop
 
         private void PopulateCategoriesUI(AppSettingsModel s)
         {
-            var defaultBase = s.Engine.DefaultSavePath ?? "";
-            if (string.IsNullOrEmpty(defaultBase)) defaultBase = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "FoxLoader");
-
-            CatCompressedPathBox.Text = s.Categories.FirstOrDefault(c => c.Name == "Compressed")?.Folder ?? System.IO.Path.Combine(defaultBase, "Compressed");
-            CatDocumentsPathBox.Text = s.Categories.FirstOrDefault(c => c.Name == "Documents")?.Folder ?? System.IO.Path.Combine(defaultBase, "Documents");
-            CatMusicPathBox.Text = s.Categories.FirstOrDefault(c => c.Name == "Music")?.Folder ?? System.IO.Path.Combine(defaultBase, "Music");
-            CatProgramsPathBox.Text = s.Categories.FirstOrDefault(c => c.Name == "Programs")?.Folder ?? System.IO.Path.Combine(defaultBase, "Programs");
-            CatVideoPathBox.Text = s.Categories.FirstOrDefault(c => c.Name == "Video")?.Folder ?? System.IO.Path.Combine(defaultBase, "Video");
+            CatCompressedPathBox.Text = PathResolver.ResolveCategoryFolder(s, "Compressed");
+            CatDocumentsPathBox.Text = PathResolver.ResolveCategoryFolder(s, "Documents");
+            CatMusicPathBox.Text = PathResolver.ResolveCategoryFolder(s, "Music");
+            CatProgramsPathBox.Text = PathResolver.ResolveCategoryFolder(s, "Programs");
+            CatVideoPathBox.Text = PathResolver.ResolveCategoryFolder(s, "Video");
 
             FileTypesBox.Text = !string.IsNullOrWhiteSpace(s.FileTypes)
                 ? s.FileTypes
@@ -383,12 +387,41 @@ namespace ErmiyaDesktop
             }
         }
 
+        private void PopulateQueueSelector(List<QueueConfigModel> queues)
+        {
+            if (QueueSelectComboBox == null) return;
+            queues ??= new();
+            QueueSelectComboBox.Items.Clear();
+            foreach (var q in queues)
+            {
+                QueueSelectComboBox.Items.Add(new ComboBoxItem
+                {
+                    Content = string.IsNullOrWhiteSpace(q.Name) ? q.Id : q.Name,
+                    Tag = q.Id
+                });
+            }
+
+            if (queues.Count > 0)
+            {
+                var idx = queues.FindIndex(q => string.Equals(q.Id, _activeQueueId, StringComparison.OrdinalIgnoreCase));
+                if (idx < 0)
+                {
+                    idx = 0;
+                    _activeQueueId = queues[0].Id;
+                }
+                QueueSelectComboBox.SelectedIndex = idx;
+            }
+        }
+
         private void QueueSelectComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (!_isInitialized) return;
             SaveCurrentQueueFields();
-            _activeQueueId = QueueSelectComboBox.SelectedIndex == 1 ? "night" : "main";
-            PopulateQueueFields(_activeQueueId);
+            if (QueueSelectComboBox.SelectedItem is ComboBoxItem item && item.Tag is string qid && !string.IsNullOrWhiteSpace(qid))
+            {
+                _activeQueueId = qid;
+                PopulateQueueFields(_activeQueueId);
+            }
         }
 
         private void PopulateQueueFields(string queueId)
@@ -672,9 +705,8 @@ namespace ErmiyaDesktop
             var candidates = new[]
             {
                 System.IO.Path.Combine(AppContext.BaseDirectory, "extension"),
-                @"D:\Project\Ermiya_Download_Manager\extension",
                 System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "extension")),
-                System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".FoxLoader", "extension")
+                System.IO.Path.Combine(SettingsStorage.ProfileDirectory, "extension")
             };
 
             foreach (var candidate in candidates)
@@ -685,7 +717,7 @@ namespace ErmiyaDesktop
                 }
             }
 
-            return @"D:\Project\Ermiya_Download_Manager\extension";
+            return System.IO.Path.Combine(AppContext.BaseDirectory, "extension");
         }
 
         private string FindCoreExecutable()
@@ -693,10 +725,7 @@ namespace ErmiyaDesktop
             var candidates = new[]
             {
                 System.IO.Path.Combine(AppContext.BaseDirectory, "ermiya-core.exe"),
-                @"D:\Project\Ermiya_Download_Manager\ReleaseOutput\ermiya-core.exe",
-                @"D:\Project\Ermiya_Download_Manager\target\debug\ermiya-core.exe",
-                @"D:\Project\Ermiya_Download_Manager\target\release\ermiya-core.exe",
-                System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "ReleaseOutput", "ermiya-core.exe")),
+                System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "target", "release", "ermiya-core.exe")),
                 System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "target", "debug", "ermiya-core.exe"))
             };
 
@@ -711,9 +740,9 @@ namespace ErmiyaDesktop
             return System.IO.Path.Combine(AppContext.BaseDirectory, "ermiya-core.exe");
         }
 
-        private (string chromiumManifest, string firefoxManifest) EnsureNativeHostManifests()
+        private (string chromiumManifest, string firefoxManifest, bool hasValidChromiumOrigin) EnsureNativeHostManifests()
         {
-            var FoxLoaderDir = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".FoxLoader");
+            var FoxLoaderDir = SettingsStorage.ProfileDirectory;
             if (!System.IO.Directory.Exists(FoxLoaderDir))
             {
                 System.IO.Directory.CreateDirectory(FoxLoaderDir);
@@ -725,13 +754,19 @@ namespace ErmiyaDesktop
             var chromiumManifest = System.IO.Path.Combine(FoxLoaderDir, "native_host_manifest_chromium.json");
             var firefoxManifest = System.IO.Path.Combine(FoxLoaderDir, "native_host_manifest_firefox.json");
 
+            var extId = (_currentSettings.BrowserExtensionId ?? string.Empty).Trim();
+            bool hasValidOrigin = extId.Length == 32 && extId.All(c => c >= 'a' && c <= 'p');
+            var originEntry = hasValidOrigin
+                ? $"chrome-extension://{extId}/"
+                : "chrome-extension://REPLACE_WITH_PUBLISHED_EXTENSION_ID/";
+
             var chromiumJson = "{\n" +
                 "  \"name\": \"com.ermiya.downloadmanager\",\n" +
                 "  \"description\": \"FoxLoader Native Messaging Host\",\n" +
                 $"  \"path\": \"{escapedCorePath}\",\n" +
                 "  \"type\": \"stdio\",\n" +
                 "  \"allowed_origins\": [\n" +
-                "    \"chrome-extension://*/\"\n" +
+                $"    \"{originEntry}\"\n" +
                 "  ]\n" +
                 "}\n";
 
@@ -756,7 +791,7 @@ namespace ErmiyaDesktop
             }
             catch { }
 
-            return (chromiumManifest, firefoxManifest);
+            return (chromiumManifest, firefoxManifest, hasValidOrigin);
         }
 
         private bool RegisterBrowserKey(string registryPath, string manifestPath)
@@ -779,67 +814,84 @@ namespace ErmiyaDesktop
 
         private void RegisterAllBrowsers_Click(object sender, RoutedEventArgs e)
         {
-            var (chromiumManifest, firefoxManifest) = EnsureNativeHostManifests();
+            var (chromiumManifest, firefoxManifest, hasValidOrigin) = EnsureNativeHostManifests();
 
-            int count = 0;
+            var succeeded = new List<string>();
+            var failed = new List<string>();
             foreach (var kvp in ChromiumBrowserKeys)
             {
                 if (RegisterBrowserKey(kvp.Value, chromiumManifest))
-                {
-                    count++;
-                }
+                    succeeded.Add(kvp.Key);
+                else
+                    failed.Add(kvp.Key);
             }
 
             if (RegisterBrowserKey(FirefoxRegistryKey, firefoxManifest))
-            {
-                count++;
-            }
+                succeeded.Add("Mozilla Firefox");
+            else
+                failed.Add("Mozilla Firefox");
 
-            SaveNotification.Severity = InfoBarSeverity.Success;
-            SaveNotification.Title = "All Browsers Integrated";
-            SaveNotification.Message = $"Native Messaging Host registered for Chrome, Edge, Brave, Firefox, Yandex, Arc, Opera, and Vivaldi! ({count} registry entries written).";
+            if (succeeded.Count == 0)
+            {
+                SaveNotification.Severity = InfoBarSeverity.Error;
+                SaveNotification.Title = "Browser Integration Failed";
+                SaveNotification.Message = "Zero browser registry entries could be written.";
+            }
+            else if (failed.Count > 0 || !hasValidOrigin)
+            {
+                SaveNotification.Severity = InfoBarSeverity.Warning;
+                SaveNotification.Title = "Browser Integration Partially Complete";
+                var originNote = hasValidOrigin ? "" : " Set browser_extension_id in settings.json for Chromium Native Messaging.";
+                SaveNotification.Message = $"Registered {succeeded.Count} browser(s); {failed.Count} failed.{originNote}";
+            }
+            else
+            {
+                SaveNotification.Severity = InfoBarSeverity.Success;
+                SaveNotification.Title = "All Browsers Integrated";
+                SaveNotification.Message = $"Native Messaging Host registered for {succeeded.Count} browser(s).";
+            }
             SaveNotification.IsOpen = true;
         }
 
         private void RegisterChrome_Click(object sender, RoutedEventArgs e)
         {
-            var (chromiumManifest, _) = EnsureNativeHostManifests();
+            var (chromiumManifest, _, _) = EnsureNativeHostManifests();
             RegisterSingleBrowser("Google Chrome", ChromiumBrowserKeys["Google Chrome"], chromiumManifest);
         }
 
         private void RegisterEdge_Click(object sender, RoutedEventArgs e)
         {
-            var (chromiumManifest, _) = EnsureNativeHostManifests();
+            var (chromiumManifest, _, _) = EnsureNativeHostManifests();
             RegisterSingleBrowser("Microsoft Edge", ChromiumBrowserKeys["Microsoft Edge"], chromiumManifest);
         }
 
         private void RegisterBrave_Click(object sender, RoutedEventArgs e)
         {
-            var (chromiumManifest, _) = EnsureNativeHostManifests();
+            var (chromiumManifest, _, _) = EnsureNativeHostManifests();
             RegisterSingleBrowser("Brave Browser", ChromiumBrowserKeys["Brave Browser"], chromiumManifest);
         }
 
         private void RegisterFirefox_Click(object sender, RoutedEventArgs e)
         {
-            var (_, firefoxManifest) = EnsureNativeHostManifests();
+            var (_, firefoxManifest, _) = EnsureNativeHostManifests();
             RegisterSingleBrowser("Mozilla Firefox", FirefoxRegistryKey, firefoxManifest);
         }
 
         private void RegisterYandex_Click(object sender, RoutedEventArgs e)
         {
-            var (chromiumManifest, _) = EnsureNativeHostManifests();
+            var (chromiumManifest, _, _) = EnsureNativeHostManifests();
             RegisterSingleBrowser("Yandex Browser", ChromiumBrowserKeys["Yandex Browser"], chromiumManifest);
         }
 
         private void RegisterArc_Click(object sender, RoutedEventArgs e)
         {
-            var (chromiumManifest, _) = EnsureNativeHostManifests();
+            var (chromiumManifest, _, _) = EnsureNativeHostManifests();
             RegisterSingleBrowser("Arc Browser", ChromiumBrowserKeys["Arc Browser"], chromiumManifest);
         }
 
         private void RegisterOperaVivaldi_Click(object sender, RoutedEventArgs e)
         {
-            var (chromiumManifest, _) = EnsureNativeHostManifests();
+            var (chromiumManifest, _, _) = EnsureNativeHostManifests();
             bool op1 = RegisterBrowserKey(ChromiumBrowserKeys["Opera Stable"], chromiumManifest);
             bool op2 = RegisterBrowserKey(ChromiumBrowserKeys["Opera GX"], chromiumManifest);
             bool viv = RegisterBrowserKey(ChromiumBrowserKeys["Vivaldi"], chromiumManifest);
@@ -964,9 +1016,8 @@ namespace ErmiyaDesktop
         {
             SaveCurrentQueueFields();
 
-            // Collect UI preferences
             string selectedTheme = (ThemeComboBox.SelectedItem is ComboBoxItem cbi && cbi.Content is string t) ? t : "System Settings";
-            ThemeManager.ApplyTheme(selectedTheme);
+            string selectedLang = (LanguageComboBox.SelectedItem is ComboBoxItem lbi && lbi.Tag is string lg) ? lg : LanguageManager.Instance.CurrentLanguage;
 
             _currentSettings.Ui.Theme = selectedTheme;
             _currentSettings.Ui.ShowIconLabels = ShowIconLabelsToggle.IsOn;
@@ -975,7 +1026,7 @@ namespace ErmiyaDesktop
             _currentSettings.Ui.StartOnBoot = StartOnBootToggle.IsOn;
             _currentSettings.Ui.MinimizeToTray = MinimizeToTrayToggle.IsOn;
             _currentSettings.Ui.CloseToTray = CloseToTrayToggle.IsOn;
-            _currentSettings.Ui.Language = LanguageManager.Instance.CurrentLanguage;
+            _currentSettings.Ui.Language = selectedLang;
 
             // Engine
             _currentSettings.Engine.DefaultSavePath = DefaultPathBox.Text?.Trim() ?? "";
@@ -1034,18 +1085,49 @@ namespace ErmiyaDesktop
             _currentSettings.ApiKey = ApiKeyBox.Text?.Trim() ?? "";
             _currentSettings.BrowserExtensionPath = ExtensionPathBox.Text?.Trim() ?? "";
 
-            // 1. Save directly to disk (guarantees persistence across dotnet run restarts)
-            SettingsStorage.SaveToDisk(_currentSettings);
-
-            // 2. Synchronize with live core daemon
+            // 1. Synchronize with live core daemon first and persist atomically (S03).
             bool syncOk = await SyncSettingsToCoreAsync();
+            try
+            {
+                SettingsStorage.SaveToDisk(_currentSettings);
+            }
+            catch (Exception ex)
+            {
+                SaveNotification.Severity = InfoBarSeverity.Error;
+                SaveNotification.Title = "Save Failed";
+                SaveNotification.Message = $"Could not persist settings: {ex.Message}";
+                SaveNotification.IsOpen = true;
+                return;
+            }
+
+            // Commit previewed theme, language, and boot registration only after persistence succeeds (S04, S05).
+            ThemeManager.CommitTheme(selectedTheme);
+            LanguageManager.Instance.CommitLanguage(selectedLang);
+            _savedTheme = selectedTheme;
+            _savedLanguage = selectedLang;
+            ApplyStartOnBoot(StartOnBootToggle.IsOn);
 
             if (portChanged)
             {
-                FoxLoaderConfig.Port = newPort;
+                // Only switch active FoxLoaderConfig port when the core confirms the new listener is reachable (S02).
+                bool newPortReady = false;
+                try
+                {
+                    using var probe = new HttpClient { Timeout = TimeSpan.FromMilliseconds(1200) };
+                    var ping = await probe.GetAsync($"http://127.0.0.1:{newPort}/status");
+                    newPortReady = ping.IsSuccessStatusCode;
+                }
+                catch { }
+
+                if (newPortReady)
+                {
+                    FoxLoaderConfig.Port = newPort;
+                }
                 SaveNotification.Severity = InfoBarSeverity.Warning;
                 SaveNotification.Title = "Port Changed";
-                SaveNotification.Message = $"Settings saved. Port updated to {newPort}. Restart core/desktop for the new port to rebind.";
+                SaveNotification.Message = newPortReady
+                    ? $"Settings saved and switched to active listener on port {newPort}."
+                    : $"Settings saved for port {newPort}. Restart FoxLoader core/desktop to bind the new port.";
             }
             else
             {
@@ -1096,14 +1178,48 @@ namespace ErmiyaDesktop
             }
         }
 
+        private static void ApplyStartOnBoot(bool enable)
+        {
+            const string runKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+            const string valueName = "FoxLoader";
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(runKeyPath);
+                if (key == null) return;
+                if (enable)
+                {
+                    var exePath = Environment.ProcessPath;
+                    if (!string.IsNullOrWhiteSpace(exePath))
+                    {
+                        key.SetValue(valueName, $"\"{exePath}\"");
+                    }
+                }
+                else
+                {
+                    key.DeleteValue(valueName, throwOnMissingValue: false);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Failed updating StartOnBoot registry entry: {ex.Message}");
+            }
+        }
+
+        private void RevertPreviewAndClose()
+        {
+            ThemeManager.PreviewTheme(_savedTheme);
+            LanguageManager.Instance.PreviewLanguage(_savedLanguage, notify: true);
+            CloseRequested?.Invoke(this, EventArgs.Empty);
+        }
+
         private void CancelBtn_Click(object sender, RoutedEventArgs e)
         {
-            CloseRequested?.Invoke(this, EventArgs.Empty);
+            RevertPreviewAndClose();
         }
 
         private void BackBtn_Click(object sender, RoutedEventArgs e)
         {
-            CloseRequested?.Invoke(this, EventArgs.Empty);
+            RevertPreviewAndClose();
         }
     }
 

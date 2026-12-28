@@ -3,11 +3,13 @@ using Microsoft.UI.Xaml.Controls;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Linq;
+using System.Threading.Tasks;
 using Windows.Storage.Pickers;
 using ErmiyaDesktop.Localization;
 
@@ -15,11 +17,20 @@ namespace ErmiyaDesktop
 {
     public sealed partial class MainPage : Page
     {
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool MessageBeep(uint uType);
+        private const uint MB_ICONASTERISK = 0x00000040;
+
         public ObservableCollection<DownloadItemViewModel> Downloads { get; } = new();
         public ObservableCollection<BatchLinkItemViewModel> BatchAllLinks { get; } = new();
-        private List<BatchLinkItemViewModel> _allDiscoveredBatchLinks = new();
+        private readonly List<BatchLinkItemViewModel> _allDiscoveredBatchLinks = new();
+        private readonly Dictionary<ulong, DownloadItemViewModel> _downloadsById = new();
+        private readonly Queue<Func<Task>> _dialogQueue = new();
+        private readonly HttpClient _pollClient = new() { Timeout = TimeSpan.FromSeconds(5) };
+        private readonly Stopwatch _pollStopwatch = Stopwatch.StartNew();
+        private double _lastPollSeconds = 0;
         private DispatcherTimer? _pollTimer;
-        private HttpClient _pollClient = new();
+        private bool _isPollRunning = false;
         private bool _isDialogShowing = false;
         private string _currentFilter = "all";
         private List<DownloadItemViewModel> _allDownloads = new();
@@ -29,6 +40,7 @@ namespace ErmiyaDesktop
         private AppSettingsModel _currentSettings = new();
         private ObservableCollection<QueueOrderItemViewModel> _editingQueueItems = new();
         private string _activeContextQueueId = "main";
+        private List<string>? _pendingWildcardUrls = null;
 
         public MainPage()
         {
@@ -41,7 +53,13 @@ namespace ErmiyaDesktop
                 NavView.SelectedItem = NavView.MenuItems[0];
 
                 LanguageManager.Instance.LanguageChanged += (s, e) => ApplyLanguage();
+                SettingsView.Saved += (s, e) =>
+                {
+                    LoadQueuesAndSettings();
+                    ApplyUiSettings();
+                };
                 ApplyLanguage();
+                ApplyUiSettings();
                 UpdateSortGlyphs();
 
                 _pollTimer = new DispatcherTimer();
@@ -51,201 +69,371 @@ namespace ErmiyaDesktop
             }
             catch (Exception ex)
             {
-                System.IO.File.WriteAllText(@"D:\Project\Ermiya_Download_Manager\crash.log", "MainPage ctor: " + ex.ToString());
+                try
+                {
+                    System.IO.Directory.CreateDirectory(SettingsStorage.ProfileDirectory);
+                    System.IO.File.WriteAllText(
+                        System.IO.Path.Combine(SettingsStorage.ProfileDirectory, "crash.log"),
+                        "MainPage ctor: " + ex.ToString());
+                }
+                catch { }
             }
+        }
+
+        private void ApplyUiSettings()
+        {
+            if (TopCommandBar != null)
+            {
+                bool showLabels = _currentSettings?.Ui?.ShowIconLabels ?? true;
+                TopCommandBar.DefaultLabelPosition = showLabels
+                    ? CommandBarDefaultLabelPosition.Right
+                    : CommandBarDefaultLabelPosition.Collapsed;
+            }
+        }
+
+        private async Task EnqueueDialogAsync(Func<Task> showAction)
+        {
+            _dialogQueue.Enqueue(showAction);
+            await DrainDialogQueueAsync();
+        }
+
+        private async Task DrainDialogQueueAsync()
+        {
+            if (_isDialogShowing) return;
+            while (_dialogQueue.Count > 0)
+            {
+                var next = _dialogQueue.Dequeue();
+                _isDialogShowing = true;
+                try
+                {
+                    await next();
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"Dialog queue error: {ex}");
+                }
+                finally
+                {
+                    _isDialogShowing = false;
+                }
+            }
+        }
+
+        private void EnqueueBatchLinksDialog(BatchInteractiveIncoming batchReq)
+        {
+            _ = EnqueueDialogAsync(async () =>
+            {
+                _allDiscoveredBatchLinks.Clear();
+                foreach (var l in batchReq.Links)
+                {
+                    string ext = System.IO.Path.GetExtension(l.FileName).ToLowerInvariant();
+                    bool isHtml = ext == ".html" || ext == ".htm" || ext == ".php" || ext == ".asp" || ext == ".aspx" || string.IsNullOrEmpty(ext);
+                    bool isImg = ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".gif" || ext == ".webp";
+                    _allDiscoveredBatchLinks.Add(new BatchLinkItemViewModel
+                    {
+                        IsSelected = !isHtml,
+                        FileName = l.FileName,
+                        FileType = !string.IsNullOrEmpty(l.FileType) ? l.FileType : "Generic",
+                        Url = l.Url,
+                        LinkText = l.LinkText,
+                        IsHtml = isHtml,
+                        IsImage = isImg
+                    });
+                }
+                ApplyBatchLinksFilter();
+                BatchAllLinksDialog.XamlRoot = this.XamlRoot;
+                SaveToOneDirTextBox.Text = PathResolver.ResolveBaseDirectory(_currentSettings);
+                UpdateBatchSaveControls();
+                await BatchAllLinksDialog.ShowAsync();
+            });
+        }
+
+        private void EnqueueWildcardFollowUp(List<string> generatedUrls)
+        {
+            _ = EnqueueDialogAsync(async () =>
+            {
+                BatchUrlsTextBox.Text = string.Join(Environment.NewLine, generatedUrls);
+                BatchAddDialog.XamlRoot = this.XamlRoot;
+                BatchSavePathBox.Text = PathResolver.ResolveBaseDirectory(_currentSettings);
+                await BatchAddDialog.ShowAsync();
+            });
         }
 
         private async void PollTimer_Tick(object? sender, object e)
         {
-            if (!_isDialogShowing) {
-                try {
-                    // Check for single interactive request
-                    var irResponse = await _pollClient.GetAsync(FoxLoaderConfig.BaseUrl + "/pop_interactive");
-                    if (irResponse.IsSuccessStatusCode) {
-                        var irJson = await irResponse.Content.ReadAsStringAsync();
-                        if (irJson != "null") {
-                            var req = JsonSerializer.Deserialize<InteractiveReq>(irJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                            if (req != null && !string.IsNullOrEmpty(req.Url)) {
-                                _isDialogShowing = true;
-                                try {
-                                    var win = new AddDownloadWindow(req.Url, req.FileName);
-                                    win.Closed += (s, ev) => { _isDialogShowing = false; };
-                                    win.Activate();
-                                } catch (Exception ex) {
-                                    _isDialogShowing = false;
-                                    try { System.IO.File.AppendAllText(System.IO.Path.Combine(AppContext.BaseDirectory, "crash.log"), $"[AddDownloadWindow Error]: {ex}\n"); } catch {}
-                                }
-                            }
-                        }
-                    }
+            if (_isPollRunning) return;
+            _isPollRunning = true;
 
-                    // Check for batch interactive requests from browser extension
-                    var birResponse = await _pollClient.GetAsync(FoxLoaderConfig.BaseUrl + "/pop_batch_interactive");
-                    if (birResponse.IsSuccessStatusCode) {
-                        var birJson = await birResponse.Content.ReadAsStringAsync();
-                        if (birJson != "null") {
-                            var batchReq = JsonSerializer.Deserialize<BatchInteractiveIncoming>(birJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                            if (batchReq != null && batchReq.Links?.Count > 0) {
-                                _isDialogShowing = true;
-                                _allDiscoveredBatchLinks.Clear();
-                                foreach (var l in batchReq.Links) {
-                                    string ext = System.IO.Path.GetExtension(l.FileName).ToLowerInvariant();
-                                    bool isHtml = ext == ".html" || ext == ".htm" || ext == ".php" || ext == ".asp" || ext == ".aspx" || string.IsNullOrEmpty(ext);
-                                    bool isImg = ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".gif" || ext == ".webp";
-                                    _allDiscoveredBatchLinks.Add(new BatchLinkItemViewModel {
-                                        IsSelected = !isHtml,
-                                        FileName = l.FileName,
-                                        FileType = !string.IsNullOrEmpty(l.FileType) ? l.FileType : "Generic",
-                                        Url = l.Url,
-                                        LinkText = l.LinkText,
-                                        IsHtml = isHtml,
-                                        IsImage = isImg
-                                    });
-                                }
-                                ApplyBatchLinksFilter();
-                                BatchAllLinksDialog.XamlRoot = this.XamlRoot;
-                                SaveToOneDirTextBox.Text = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + @"\Downloads\FoxLoader";
-                                var dialogTask = BatchAllLinksDialog.ShowAsync();
-                                _ = dialogTask.AsTask().ContinueWith(_ => { _isDialogShowing = false; });
-                            }
-                        }
-                    }
-                } catch {
-                    _isDialogShowing = false;
-                }
-            }
-
-            try 
+            try
             {
+                // Fetch interactive requests and queue ContentDialogs through a single serializer (W03).
+                if (!_isDialogShowing)
+                {
+                    try
+                    {
+                        var irResponse = await _pollClient.GetAsync(FoxLoaderConfig.BaseUrl + "/pop_interactive");
+                        if (irResponse.IsSuccessStatusCode)
+                        {
+                            var irJson = await irResponse.Content.ReadAsStringAsync();
+                            if (irJson != "null")
+                            {
+                                var req = JsonSerializer.Deserialize<InteractiveReq>(irJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                                if (req != null && !string.IsNullOrEmpty(req.Url))
+                                {
+                                    var win = new AddDownloadWindow(req.Url, req.FileName);
+                                    win.Activate();
+                                }
+                            }
+                        }
+
+                        var birResponse = await _pollClient.GetAsync(FoxLoaderConfig.BaseUrl + "/pop_batch_interactive");
+                        if (birResponse.IsSuccessStatusCode)
+                        {
+                            var birJson = await birResponse.Content.ReadAsStringAsync();
+                            if (birJson != "null")
+                            {
+                                var batchReq = JsonSerializer.Deserialize<BatchInteractiveIncoming>(birJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                                if (batchReq != null && batchReq.Links?.Count > 0)
+                                {
+                                    EnqueueBatchLinksDialog(batchReq);
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                // Reconcile full downloads list by ID using actual elapsed poll interval (W04, W09, W10, W16).
+                double nowSec = _pollStopwatch.Elapsed.TotalSeconds;
+                double elapsedSec = _lastPollSeconds > 0 ? Math.Max(0.25, nowSec - _lastPollSeconds) : 1.0;
+                _lastPollSeconds = nowSec;
+
                 var response = await _pollClient.GetAsync(FoxLoaderConfig.BaseUrl + "/status");
                 if (response.IsSuccessStatusCode)
                 {
                     var json = await response.Content.ReadAsStringAsync();
                     var statuses = JsonSerializer.Deserialize<JobStatus[]>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                    
                     if (statuses == null) return;
+
+                    var activeIds = new HashSet<ulong>();
+                    string speedUnit = _currentSettings?.Ui?.SpeedUnit ?? "Bytes";
+                    bool playSound = _currentSettings?.Ui?.NotificationSounds ?? true;
+                    bool anyNewlyCompleted = false;
 
                     foreach (var status in statuses)
                     {
-                        var vm = _allDownloads.FirstOrDefault(d => d.Id == status.Id);
-                        if (vm == null)
+                        activeIds.Add(status.Id);
+                        if (!_downloadsById.TryGetValue(status.Id, out var vm))
                         {
-                            vm = new DownloadItemViewModel { Id = status.Id, FileName = status.FileName, Url = status.Url, SavePath = status.SavePath, Queue = status.Queue };
+                            vm = new DownloadItemViewModel
+                            {
+                                Id = status.Id,
+                                FileName = status.FileName,
+                                Url = status.Url,
+                                SavePath = status.SavePath,
+                                Queue = status.Queue,
+                                LastTryAt = DateTimeOffset.Now
+                            };
+                            _downloadsById[status.Id] = vm;
                             _allDownloads.Add(vm);
                         }
                         else
                         {
-                            vm.Queue = status.Queue;
+                            if (!string.Equals(vm.FileName, status.FileName, StringComparison.Ordinal))
+                                vm.FileName = status.FileName;
+                            if (!string.Equals(vm.SavePath, status.SavePath, StringComparison.Ordinal))
+                                vm.SavePath = status.SavePath;
+                            if (!string.Equals(vm.Url, status.Url, StringComparison.Ordinal))
+                                vm.Url = status.Url;
+                            if (!string.Equals(vm.Queue, status.Queue, StringComparison.Ordinal))
+                                vm.Queue = status.Queue;
                         }
 
-                        // Calculate speed with rolling Exponential Moving Average (EMA)
+                        string prevStatus = vm.Status;
+                        bool wasCompleted = PathResolver.IsCompletedStatus(prevStatus);
+
                         long currentDownloaded = (long)status.Downloaded;
                         long downloadedDelta = Math.Max(0, currentDownloaded - vm.LastDownloadedBytes);
                         vm.LastDownloadedBytes = currentDownloaded;
+                        vm.DownloadedBytes = status.Downloaded;
+                        vm.TotalSize = status.TotalSize;
 
-                        bool isPaused = status.StatusText.StartsWith("Paused", StringComparison.OrdinalIgnoreCase);
-                        bool isCompleted = status.StatusText.Equals("Completed", StringComparison.OrdinalIgnoreCase);
-                        bool isFailed = status.StatusText.Contains("Failed", StringComparison.OrdinalIgnoreCase);
+                        bool isPaused = PathResolver.IsPausedStatus(status.StatusText);
+                        bool isCompleted = PathResolver.IsCompletedStatus(status.StatusText);
+                        bool isFailed = PathResolver.IsFailedStatus(status.StatusText);
+
+                        if (!string.Equals(prevStatus, status.StatusText, StringComparison.Ordinal))
+                        {
+                            vm.LastTryAt = DateTimeOffset.Now;
+                        }
+                        if (isCompleted && !wasCompleted)
+                        {
+                            anyNewlyCompleted = true;
+                        }
 
                         if (isPaused)
                         {
                             vm.SmoothedSpeed = 0;
-                            vm.SpeedText = "0 MB/s";
-                            vm.RemainingText = "Paused";
+                            vm.SpeedText = PathResolver.FormatSpeed(0, speedUnit);
+                            vm.RemainingSeconds = long.MaxValue - 2;
+                            vm.RemainingText = LanguageManager.Instance.Get("Status_Paused", "Paused");
                         }
                         else if (isCompleted)
                         {
                             vm.SmoothedSpeed = 0;
-                            vm.SpeedText = "0 MB/s";
-                            vm.RemainingText = "Completed";
+                            vm.SpeedText = PathResolver.FormatSpeed(0, speedUnit);
+                            vm.RemainingSeconds = 0;
+                            vm.RemainingText = LanguageManager.Instance.Get("Status_Completed", "Completed");
                         }
                         else if (isFailed)
                         {
                             vm.SmoothedSpeed = 0;
-                            vm.SpeedText = "0 MB/s";
-                            vm.RemainingText = "Failed";
+                            vm.SpeedText = PathResolver.FormatSpeed(0, speedUnit);
+                            vm.RemainingSeconds = long.MaxValue - 1;
+                            vm.RemainingText = LanguageManager.Instance.Get("Status_Failed", "Failed");
                         }
                         else
                         {
+                            double instantRate = downloadedDelta / elapsedSec;
                             const double alpha = 0.35;
-                            vm.SmoothedSpeed = alpha * downloadedDelta + (1.0 - alpha) * vm.SmoothedSpeed;
-                            vm.SpeedText = $"{(vm.SmoothedSpeed / (1024.0 * 1024.0)):F2} MB/s";
+                            vm.SmoothedSpeed = alpha * instantRate + (1.0 - alpha) * vm.SmoothedSpeed;
+                            vm.SpeedText = PathResolver.FormatSpeed(vm.SmoothedSpeed, speedUnit);
 
-                            if (status.TotalSize.HasValue && status.TotalSize.Value > 0 && vm.SmoothedSpeed > 1024)
+                            if (status.TotalSize.HasValue && status.TotalSize.Value > 0 && vm.SmoothedSpeed > 128)
                             {
-                                long bytesRemaining = (long)Math.Max(0, (long)status.TotalSize.Value - currentDownloaded);
+                                long bytesRemaining = Math.Max(0, (long)status.TotalSize.Value - currentDownloaded);
                                 long secondsLeft = (long)(bytesRemaining / vm.SmoothedSpeed);
-                                vm.RemainingText = FormatRemainingTime(secondsLeft);
+                                vm.RemainingSeconds = secondsLeft;
+                                vm.RemainingText = PathResolver.FormatRemainingTime(secondsLeft);
                             }
                             else
                             {
+                                vm.RemainingSeconds = long.MaxValue;
                                 vm.RemainingText = "Estimating...";
                             }
                         }
 
+                        if (status.Chunks != null && status.Chunks.Length > 1)
+                        {
+                            vm.ResumeCapabilityText = "Yes (Multi-part)";
+                        }
+                        else if (status.Chunks != null && status.Chunks.Length == 1 && status.TotalSize.HasValue)
+                        {
+                            vm.ResumeCapabilityText = "Single stream";
+                        }
+                        else
+                        {
+                            vm.ResumeCapabilityText = LanguageManager.Instance.Get("Status_Unknown", "Unknown");
+                        }
+
                         if (status.TotalSize.HasValue && status.TotalSize.Value > 0)
                         {
-                            vm.Progress = ((double)status.Downloaded / status.TotalSize.Value) * 100;
+                            vm.Progress = ((double)status.Downloaded / status.TotalSize.Value) * 100.0;
                             vm.PercentageText = $"{vm.Progress:F1}%";
-                            vm.TotalSizeText = $"{(status.TotalSize.Value / (1024.0 * 1024.0)):F2} MB";
-                            
-                            // Update chunks
-                            if (vm.Chunks.Count != status.Chunks.Length) {
-                                vm.Chunks.Clear();
-                                foreach (var c in status.Chunks) vm.Chunks.Add(new ChunkViewModel());
+                            vm.TotalSizeText = PathResolver.FormatBytes(status.TotalSize.Value);
+
+                            if (status.Chunks != null)
+                            {
+                                if (vm.Chunks.Count != status.Chunks.Length)
+                                {
+                                    vm.Chunks.Clear();
+                                    foreach (var _ in status.Chunks) vm.Chunks.Add(new ChunkViewModel());
+                                }
+                                for (int i = 0; i < status.Chunks.Length; i++)
+                                {
+                                    var c = status.Chunks[i];
+                                    double ratio = 0;
+                                    if (c.End > c.Start) ratio = (double)c.Downloaded / (c.End - c.Start + 1);
+                                    vm.Chunks[i].ProgressWidth = Math.Max(0, Math.Min(1, ratio));
+                                }
                             }
-                            for (int i = 0; i < status.Chunks.Length; i++) {
-                                var c = status.Chunks[i];
-                                double ratio = 0;
-                                if (c.End > c.Start) ratio = (double)c.Downloaded / (c.End - c.Start + 1);
-                                vm.Chunks[i].ProgressWidth = Math.Max(0, Math.Min(1, ratio));
-                            }
-                            
-                            vm.Status = status.StatusText;
                         }
                         else
                         {
                             vm.Progress = 0;
-                            vm.PercentageText = "Unknown";
-                            vm.TotalSizeText = $"{status.Downloaded / (1024 * 1024)} MB";
-                            vm.Status = status.StatusText;
+                            vm.PercentageText = isCompleted ? "100%" : LanguageManager.Instance.Get("Status_Unknown", "Unknown");
+                            vm.TotalSizeText = status.Downloaded > 0
+                                ? PathResolver.FormatBytes(status.Downloaded)
+                                : LanguageManager.Instance.Get("Status_Unknown", "Unknown");
+                        }
+
+                        vm.Status = status.StatusText;
+                    }
+
+                    // Drop confirmed items absent from authoritative /status response (W04).
+                    for (int i = _allDownloads.Count - 1; i >= 0; i--)
+                    {
+                        var existing = _allDownloads[i];
+                        if (existing.Id != 0 && !activeIds.Contains(existing.Id))
+                        {
+                            _downloadsById.Remove(existing.Id);
+                            _allDownloads.RemoveAt(i);
                         }
                     }
+
+                    if (anyNewlyCompleted && playSound)
+                    {
+                        try { MessageBeep(MB_ICONASTERISK); } catch { }
+                    }
+
                     ApplyFilter();
                 }
             }
             catch { }
+            finally
+            {
+                _isPollRunning = false;
+            }
         }
 
         public async void AddDownloadBtn_Click(object sender, RoutedEventArgs e)
         {
-            NewDownloadDialog.XamlRoot = this.XamlRoot;
-            SavePathTextBox.Text = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + @"\Downloads\FoxLoader";
-            FileNameTextBox.Text = string.Empty;
+            await EnqueueDialogAsync(async () =>
+            {
+                NewDownloadDialog.XamlRoot = this.XamlRoot;
+                SavePathTextBox.Text = PathResolver.ResolveBaseDirectory(_currentSettings);
+                FileNameTextBox.Text = string.Empty;
+                if (NewDownloadErrorText != null)
+                {
+                    NewDownloadErrorText.Text = string.Empty;
+                    NewDownloadErrorText.Visibility = Visibility.Collapsed;
+                }
 
-            try {
-                var dataPackageView = Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
-                if (dataPackageView.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.Text)) {
-                    var text = await dataPackageView.GetTextAsync();
-                    if (Uri.TryCreate(text, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)) {
-                        UrlTextBox.Text = text;
-                    } else {
+                try
+                {
+                    var dataPackageView = Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
+                    if (dataPackageView.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.Text))
+                    {
+                        var text = await dataPackageView.GetTextAsync();
+                        if (Uri.TryCreate(text, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+                        {
+                            UrlTextBox.Text = text;
+                        }
+                        else
+                        {
+                            UrlTextBox.Text = string.Empty;
+                        }
+                    }
+                    else
+                    {
                         UrlTextBox.Text = string.Empty;
                     }
-                } else {
-                    UrlTextBox.Text = string.Empty;
                 }
-            } catch { UrlTextBox.Text = string.Empty; }
+                catch { UrlTextBox.Text = string.Empty; }
 
-            await NewDownloadDialog.ShowAsync();
+                await NewDownloadDialog.ShowAsync();
+            });
         }
 
         private async void BatchDownloadBtn_Click(object sender, RoutedEventArgs e)
         {
-            BatchAddDialog.XamlRoot = this.XamlRoot;
-            BatchSavePathBox.Text = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + @"\Downloads\FoxLoader";
-            BatchUrlsTextBox.Text = string.Empty;
-            await BatchAddDialog.ShowAsync();
+            await EnqueueDialogAsync(async () =>
+            {
+                BatchAddDialog.XamlRoot = this.XamlRoot;
+                BatchSavePathBox.Text = PathResolver.ResolveBaseDirectory(_currentSettings);
+                BatchUrlsTextBox.Text = string.Empty;
+                await BatchAddDialog.ShowAsync();
+            });
         }
 
         private async void BatchAddDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
@@ -315,15 +503,14 @@ namespace ErmiyaDesktop
             var queue = BatchQueueComboBox.SelectedItem is ComboBoxItem cbi ? (cbi.Tag?.ToString() ?? cbi.Content?.ToString() ?? "main") : "main";
 
             bool routeByCategory = BatchRoutingRadio.SelectedIndex == 0;
-            var customSavePath = BatchSavePathBox.Text;
-            var basePath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + @"\Downloads\FoxLoader";
+            var customSavePath = BatchSavePathBox.Text?.Trim();
             bool hideHtml = HideHtmlCheckBox.IsChecked ?? false;
 
             var items = new List<object>();
             foreach (var line in lines)
             {
                 var url = line.Trim();
-                if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+                if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
                 {
                     var ext = System.IO.Path.GetExtension(uri.LocalPath).ToLowerInvariant();
                     if (hideHtml && (ext == ".html" || ext == ".htm" || ext == ".php" || ext == ".asp" || ext == ".aspx" || ext == ".jsp"))
@@ -335,20 +522,12 @@ namespace ErmiyaDesktop
                     if (string.IsNullOrEmpty(fileName)) fileName = "downloaded_file";
                     fileName = Uri.UnescapeDataString(fileName);
 
-                    string targetPath = customSavePath;
-                    if (routeByCategory)
-                    {
-                        string category = "General";
-                        if (ext == ".zip" || ext == ".rar" || ext == ".7z" || ext == ".tar" || ext == ".gz") category = "Compressed";
-                        else if (ext == ".pdf" || ext == ".doc" || ext == ".docx" || ext == ".txt" || ext == ".xlsx") category = "Documents";
-                        else if (ext == ".mp3" || ext == ".wav" || ext == ".flac") category = "Music";
-                        else if (ext == ".exe" || ext == ".msi" || ext == ".apk") category = "Programs";
-                        else if (ext == ".mp4" || ext == ".mkv" || ext == ".avi") category = "Video";
-                        
-                        targetPath = System.IO.Path.Combine(basePath, category);
-                    }
+                    string targetPath = routeByCategory
+                        ? PathResolver.ResolveCategoryFolder(_currentSettings, PathResolver.DetectCategory(fileName))
+                        : PathResolver.ResolveDownloadDirectory(_currentSettings, customSavePath, null, fileName);
 
-                    items.Add(new {
+                    items.Add(new
+                    {
                         url = url,
                         file_name = fileName,
                         save_path = targetPath,
@@ -360,10 +539,20 @@ namespace ErmiyaDesktop
 
             if (items.Count > 0)
             {
-                using var client = new HttpClient();
-                var payload = new { items = items };
-                var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                await client.PostAsync(FoxLoaderConfig.BaseUrl + "/batch_add", content);
+                try
+                {
+                    var payload = new { items = items };
+                    var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                    var res = await _pollClient.PostAsync(FoxLoaderConfig.BaseUrl + "/batch_add", content);
+                    if (!res.IsSuccessStatusCode)
+                    {
+                        ShowNotification($"Batch add failed (HTTP {(int)res.StatusCode}).", InfoBarSeverity.Error);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ShowNotification($"Batch add failed: {ex.Message}", InfoBarSeverity.Error);
+                }
             }
         }
 
@@ -396,6 +585,7 @@ namespace ErmiyaDesktop
             if (BtnStopAll != null) BtnStopAll.Label = lm.Get("Toolbar_StopAll", "Stop All");
             if (BtnRemove != null) BtnRemove.Label = lm.Get("Toolbar_Remove", "Remove");
             if (BtnRemoveCompleted != null) BtnRemoveCompleted.Label = lm.Get("Toolbar_Clear", "Remove Completed");
+            if (BtnExportImport != null) BtnExportImport.Label = lm.Get("Toolbar_ExportImport", "Export / Import");
             if (BtnScheduler != null) BtnScheduler.Label = lm.Get("Toolbar_Scheduler", "Scheduler");
             if (BtnOptions != null) BtnOptions.Label = lm.Get("Toolbar_Options", "Options");
 
@@ -428,15 +618,7 @@ namespace ErmiyaDesktop
             if (CategoryComboBox.SelectedItem is ComboBoxItem item && SavePathTextBox != null)
             {
                 var cat = item.Content?.ToString() ?? "General";
-                var basePath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + @"\Downloads\FoxLoader";
-                if (cat != "General")
-                {
-                    SavePathTextBox.Text = System.IO.Path.Combine(basePath, cat);
-                }
-                else
-                {
-                    SavePathTextBox.Text = basePath;
-                }
+                SavePathTextBox.Text = PathResolver.ResolveCategoryFolder(_currentSettings, cat);
             }
         }
 
@@ -462,60 +644,89 @@ namespace ErmiyaDesktop
 
         private async void NewDownloadDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
         {
-            var url = UrlTextBox.Text;
-            var fileName = FileNameTextBox.Text;
-            var savePath = SavePathTextBox.Text;
+            var url = UrlTextBox.Text?.Trim() ?? string.Empty;
+            var fileName = FileNameTextBox.Text?.Trim() ?? string.Empty;
+            var category = (CategoryComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "General";
+            var savePath = PathResolver.ResolveDownloadDirectory(_currentSettings, SavePathTextBox.Text, category, fileName);
             bool startImmediately = StartNowCheckBox.IsChecked ?? true;
             string queueName = QueueComboBox.SelectedItem is ComboBoxItem cbi ? (cbi.Tag?.ToString() ?? cbi.Content?.ToString() ?? "main") : "main";
-            
-            if (string.IsNullOrWhiteSpace(url) || string.IsNullOrWhiteSpace(fileName)) return;
 
-            var item = new DownloadItemViewModel 
-            { 
-                FileName = fileName, 
-                Url = url,
-                SavePath = savePath,
-                Queue = queueName,
-                Status = startImmediately ? "Connecting to Rust Core..." : "Paused", 
-                Progress = 0,
-                TotalSizeText = "Unknown",
-                SpeedText = "0 MB/s",
-                RemainingText = "Estimating..."
-            };
-            if (!_allDownloads.Contains(item))
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var parsed) ||
+                (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps))
             {
-                _allDownloads.Add(item);
+                args.Cancel = true;
+                if (NewDownloadErrorText != null)
+                {
+                    NewDownloadErrorText.Text = LanguageManager.Instance.Get("Msg_InvalidUrl", "Please enter a valid http:// or https:// URL.");
+                    NewDownloadErrorText.Visibility = Visibility.Visible;
+                }
+                return;
             }
-            if (MatchesFilter(item))
+            if (string.IsNullOrWhiteSpace(fileName))
             {
-                Downloads.Add(item);
+                args.Cancel = true;
+                if (NewDownloadErrorText != null)
+                {
+                    NewDownloadErrorText.Text = LanguageManager.Instance.Get("Msg_EmptyFileName", "File name cannot be empty.");
+                    NewDownloadErrorText.Visibility = Visibility.Visible;
+                }
+                return;
             }
-            UrlTextBox.Text = string.Empty;
 
-            try 
+            var deferral = args.GetDeferral();
+            try
             {
-                using var client = new HttpClient();
                 var payload = new { url = url, file_name = fileName, save_path = savePath, start_immediately = startImmediately, queue = queueName };
                 var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                var response = await client.PostAsync(FoxLoaderConfig.BaseUrl + "/add", content);
-                
+                var response = await _pollClient.PostAsync(FoxLoaderConfig.BaseUrl + "/add", content);
+
                 if (response.IsSuccessStatusCode)
                 {
-                    item.Status = "Added to queue";
                     var resJson = await response.Content.ReadAsStringAsync();
                     var addRes = JsonSerializer.Deserialize<AddDownloadRes>(resJson, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                    if (addRes != null) {
-                        item.Id = addRes.Id;
+                    ulong newId = addRes?.Id ?? 0;
+                    var item = new DownloadItemViewModel
+                    {
+                        Id = newId,
+                        FileName = fileName,
+                        Url = url,
+                        SavePath = savePath,
+                        Queue = queueName,
+                        Status = startImmediately ? "Starting..." : "Added to queue",
+                        Progress = 0,
+                        TotalSizeText = LanguageManager.Instance.Get("Status_Unknown", "Unknown"),
+                        SpeedText = PathResolver.FormatSpeed(0, _currentSettings?.Ui?.SpeedUnit),
+                        RemainingText = "Estimating...",
+                        LastTryAt = DateTimeOffset.Now
+                    };
+                    if (newId != 0) _downloadsById[newId] = item;
+                    _allDownloads.Add(item);
+                    if (MatchesFilter(item)) Downloads.Add(item);
+                    UrlTextBox.Text = string.Empty;
+                    if (NewDownloadErrorText != null) NewDownloadErrorText.Visibility = Visibility.Collapsed;
+                }
+                else
+                {
+                    args.Cancel = true;
+                    if (NewDownloadErrorText != null)
+                    {
+                        NewDownloadErrorText.Text = $"Core rejected request (HTTP {(int)response.StatusCode}).";
+                        NewDownloadErrorText.Visibility = Visibility.Visible;
                     }
                 }
-                else 
+            }
+            catch (Exception ex)
+            {
+                args.Cancel = true;
+                if (NewDownloadErrorText != null)
                 {
-                    item.Status = $"Failed: {response.StatusCode}";
+                    NewDownloadErrorText.Text = $"Core is offline: {ex.Message}";
+                    NewDownloadErrorText.Visibility = Visibility.Visible;
                 }
             }
-            catch (Exception)
+            finally
             {
-                item.Status = "Core is offline";
+                deferral.Complete();
             }
         }
 
@@ -672,7 +883,7 @@ namespace ErmiyaDesktop
                     var pauseContent = new StringContent(JsonSerializer.Serialize(new { id = item.Id }), Encoding.UTF8, "application/json");
                     await client.PostAsync(FoxLoaderConfig.BaseUrl + "/pause", pauseContent);
 
-                    var payload = new { url = item.Url, file_name = item.FileName, save_path = item.SavePath, start_immediately = true, queue = "Main Queue" };
+                    var payload = new { url = item.Url, file_name = item.FileName, save_path = item.SavePath, start_immediately = true, queue = "main" };
                     var addContent = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
                     await client.PostAsync(FoxLoaderConfig.BaseUrl + "/add", addContent);
                 }
@@ -773,16 +984,19 @@ namespace ErmiyaDesktop
 
         private async void ShowPropertiesFor(DownloadItemViewModel item)
         {
-            PropFileNameText.Text = item.FileName;
-            PropStatusText.Text = item.Status;
-            PropUrlText.Text = item.Url;
-            PropSizeText.Text = item.TotalSizeText;
-            PropSpeedText.Text = item.SpeedText;
-            PropPathText.Text = item.SavePath;
-            ChecksumTextBox.Text = string.Empty;
+            await EnqueueDialogAsync(async () =>
+            {
+                PropFileNameText.Text = item.FileName;
+                PropStatusText.Text = item.Status;
+                PropUrlText.Text = item.Url;
+                PropSizeText.Text = item.TotalSizeText;
+                PropSpeedText.Text = item.SpeedText;
+                PropPathText.Text = item.SavePath;
+                ChecksumTextBox.Text = string.Empty;
 
-            PropertiesDialog.XamlRoot = this.XamlRoot;
-            await PropertiesDialog.ShowAsync();
+                PropertiesDialog.XamlRoot = this.XamlRoot;
+                await PropertiesDialog.ShowAsync();
+            });
         }
 
         private void MenuDeleteFromDisk_Click(object sender, RoutedEventArgs e)
@@ -826,37 +1040,51 @@ namespace ErmiyaDesktop
 
         private async void PromptDelete(List<DownloadItemViewModel> items, bool deleteFromDisk = false)
         {
-            _itemsToDelete = new List<DownloadItemViewModel>(items);
-            if (items.Count == 1)
+            await EnqueueDialogAsync(async () =>
             {
-                DeleteFileNameText.Text = items[0].FileName;
-            }
-            else
-            {
-                DeleteFileNameText.Text = $"{items.Count} items selected";
-            }
-            DeleteFromDiskCheckBox.IsChecked = deleteFromDisk;
-            DeleteConfirmDialog.XamlRoot = this.XamlRoot;
-            await DeleteConfirmDialog.ShowAsync();
+                _itemsToDelete = new List<DownloadItemViewModel>(items);
+                DeleteFileNameText.Text = items.Count == 1 ? items[0].FileName : $"{items.Count} items selected";
+                DeleteFromDiskCheckBox.IsChecked = deleteFromDisk;
+                DeleteConfirmDialog.XamlRoot = this.XamlRoot;
+                await DeleteConfirmDialog.ShowAsync();
+            });
         }
 
         private async void DeleteConfirmDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
         {
             bool deleteFromDisk = DeleteFromDiskCheckBox.IsChecked ?? false;
-            using var client = new HttpClient();
-            foreach (var item in _itemsToDelete)
+            var toDelete = _itemsToDelete.ToList();
+            _itemsToDelete.Clear();
+            int failures = 0;
+
+            foreach (var item in toDelete)
             {
                 try
                 {
-                    _allDownloads.Remove(item);
-                    Downloads.Remove(item);
                     var payload = new { id = item.Id, delete_from_disk = deleteFromDisk };
                     var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                    await client.PostAsync(FoxLoaderConfig.BaseUrl + "/delete", content);
+                    var res = await _pollClient.PostAsync(FoxLoaderConfig.BaseUrl + "/delete", content);
+                    if (res.IsSuccessStatusCode)
+                    {
+                        _downloadsById.Remove(item.Id);
+                        _allDownloads.Remove(item);
+                        Downloads.Remove(item);
+                    }
+                    else
+                    {
+                        failures++;
+                    }
                 }
-                catch { }
+                catch
+                {
+                    failures++;
+                }
             }
-            _itemsToDelete.Clear();
+
+            if (failures > 0)
+            {
+                ShowNotification($"Failed to delete {failures} item(s). Core rejected the request or is offline.", InfoBarSeverity.Error);
+            }
         }
 
         private void DownloadsList_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
@@ -875,7 +1103,7 @@ namespace ErmiyaDesktop
                 var targets = GetSelectedDownloads();
                 if (targets.Count > 0)
                 {
-                    bool anyActive = targets.Any(t => t.Status == "Downloading" || t.Status == "Connecting");
+                    bool anyActive = targets.Any(t => PathResolver.IsActiveTransferStatus(t.Status));
                     if (anyActive)
                     {
                         MenuPause_Click(sender, e);
@@ -928,23 +1156,39 @@ namespace ErmiyaDesktop
         {
             IEnumerable<DownloadItemViewModel> query = _currentSortCol switch
             {
-                "FileName" => _currentSortAscending ? _allDownloads.OrderBy(d => d.FileName) : _allDownloads.OrderByDescending(d => d.FileName),
+                "FileName" => _currentSortAscending ? _allDownloads.OrderBy(d => d.FileName, StringComparer.OrdinalIgnoreCase) : _allDownloads.OrderByDescending(d => d.FileName, StringComparer.OrdinalIgnoreCase),
                 "Size" => _currentSortAscending ? _allDownloads.OrderBy(d => d.TotalSize ?? 0) : _allDownloads.OrderByDescending(d => d.TotalSize ?? 0),
-                "Status" => _currentSortAscending ? _allDownloads.OrderBy(d => d.Status) : _allDownloads.OrderByDescending(d => d.Status),
-                "TimeLeft" => _currentSortAscending ? _allDownloads.OrderBy(d => d.RemainingText) : _allDownloads.OrderByDescending(d => d.RemainingText),
+                "Status" => _currentSortAscending ? _allDownloads.OrderBy(d => d.Status, StringComparer.OrdinalIgnoreCase) : _allDownloads.OrderByDescending(d => d.Status, StringComparer.OrdinalIgnoreCase),
+                "TimeLeft" => _currentSortAscending ? _allDownloads.OrderBy(d => d.RemainingSeconds ?? long.MaxValue) : _allDownloads.OrderByDescending(d => d.RemainingSeconds ?? long.MaxValue),
                 "TransferRate" => _currentSortAscending ? _allDownloads.OrderBy(d => d.SmoothedSpeed) : _allDownloads.OrderByDescending(d => d.SmoothedSpeed),
-                "LastTry" => _currentSortAscending ? _allDownloads.OrderBy(d => d.Id) : _allDownloads.OrderByDescending(d => d.Id),
+                "LastTry" => _currentSortAscending ? _allDownloads.OrderBy(d => d.LastTryAt ?? DateTimeOffset.MinValue) : _allDownloads.OrderByDescending(d => d.LastTryAt ?? DateTimeOffset.MinValue),
                 _ => _allDownloads
             };
             _allDownloads = query.ToList();
             ApplyFilter();
         }
 
-        private void BatchWildcardBtn_Click(object sender, RoutedEventArgs e)
+        private async void BatchWildcardBtn_Click(object sender, RoutedEventArgs e)
         {
-            BatchWildcardDialog.XamlRoot = this.XamlRoot;
-            UpdateWildcardPreviews();
-            _ = BatchWildcardDialog.ShowAsync();
+            await EnqueueDialogAsync(async () =>
+            {
+                _pendingWildcardUrls = null;
+                if (WildcardErrorText != null)
+                {
+                    WildcardErrorText.Text = string.Empty;
+                    WildcardErrorText.Visibility = Visibility.Collapsed;
+                }
+                BatchWildcardDialog.XamlRoot = this.XamlRoot;
+                UpdateWildcardPreviews();
+                await BatchWildcardDialog.ShowAsync();
+
+                if (_pendingWildcardUrls != null && _pendingWildcardUrls.Count > 0)
+                {
+                    var nextUrls = _pendingWildcardUrls;
+                    _pendingWildcardUrls = null;
+                    EnqueueWildcardFollowUp(nextUrls);
+                }
+            });
         }
 
         private void WildcardAddress_TextChanged(object sender, TextChangedEventArgs e)
@@ -995,23 +1239,52 @@ namespace ErmiyaDesktop
             }
         }
 
-        private async void BatchWildcardDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
+        private void BatchWildcardDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
         {
             string pattern = WildcardAddressBox.Text.Trim();
-            if (string.IsNullOrEmpty(pattern) || !pattern.Contains('*')) return;
+            if (string.IsNullOrEmpty(pattern) || !pattern.Contains('*'))
+            {
+                args.Cancel = true;
+                if (WildcardErrorText != null)
+                {
+                    WildcardErrorText.Text = "Please enter an address containing the '*' wildcard.";
+                    WildcardErrorText.Visibility = Visibility.Visible;
+                }
+                return;
+            }
 
             var generatedUrls = new List<string>();
             bool isNumbers = WildcardNumbersRadio.IsChecked ?? true;
             if (isNumbers)
             {
+                if (double.IsNaN(WildcardFromBox.Value) || double.IsNaN(WildcardToBox.Value) || double.IsNaN(WildcardDigitsBox.Value))
+                {
+                    args.Cancel = true;
+                    if (WildcardErrorText != null)
+                    {
+                        WildcardErrorText.Text = "From, To, and Wildcard size must be valid numbers.";
+                        WildcardErrorText.Visibility = Visibility.Visible;
+                    }
+                    return;
+                }
+
                 long from = (long)WildcardFromBox.Value;
                 long to = (long)WildcardToBox.Value;
-                int digits = (int)WildcardDigitsBox.Value;
-                if (digits < 1) digits = 1;
-                string fmt = new string('0', digits);
-
+                int digits = Math.Clamp((int)WildcardDigitsBox.Value, 1, 10);
                 long start = Math.Min(from, to);
                 long end = Math.Max(from, to);
+                if (end - start > 9999)
+                {
+                    args.Cancel = true;
+                    if (WildcardErrorText != null)
+                    {
+                        WildcardErrorText.Text = "Range is limited to 10,000 items per batch.";
+                        WildcardErrorText.Visibility = Visibility.Visible;
+                    }
+                    return;
+                }
+
+                string fmt = new string('0', digits);
                 for (long i = start; i <= end; i++)
                 {
                     generatedUrls.Add(pattern.Replace("*", i.ToString(fmt)));
@@ -1025,19 +1298,17 @@ namespace ErmiyaDesktop
                 }
             }
 
-            if (generatedUrls.Count > 0)
-            {
-                BatchUrlsTextBox.Text = string.Join(Environment.NewLine, generatedUrls);
-                BatchAddDialog.XamlRoot = this.XamlRoot;
-                BatchSavePathBox.Text = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + @"\Downloads\FoxLoader";
-                await BatchAddDialog.ShowAsync();
-            }
+            // Defer opening BatchAddDialog until BatchWildcardDialog closes cleanly (W02).
+            _pendingWildcardUrls = generatedUrls;
         }
 
         private async void ExportList_Click(object sender, RoutedEventArgs e)
         {
-            ExportListDialog.XamlRoot = this.XamlRoot;
-            await ExportListDialog.ShowAsync();
+            await EnqueueDialogAsync(async () =>
+            {
+                ExportListDialog.XamlRoot = this.XamlRoot;
+                await ExportListDialog.ShowAsync();
+            });
         }
 
         private async void ExportListDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
@@ -1099,10 +1370,7 @@ namespace ErmiyaDesktop
 
                 if (lines.Count > 0)
                 {
-                    BatchUrlsTextBox.Text = string.Join(Environment.NewLine, lines);
-                    BatchAddDialog.XamlRoot = this.XamlRoot;
-                    BatchSavePathBox.Text = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + @"\Downloads\FoxLoader";
-                    await BatchAddDialog.ShowAsync();
+                    EnqueueWildcardFollowUp(lines);
                 }
             }
         }
@@ -1183,9 +1451,13 @@ namespace ErmiyaDesktop
                 }
 
                 ApplyBatchLinksFilter();
-                BatchAllLinksDialog.XamlRoot = this.XamlRoot;
-                SaveToOneDirTextBox.Text = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + @"\Downloads\FoxLoader";
-                await BatchAllLinksDialog.ShowAsync();
+                await EnqueueDialogAsync(async () =>
+                {
+                    BatchAllLinksDialog.XamlRoot = this.XamlRoot;
+                    SaveToOneDirTextBox.Text = PathResolver.ResolveBaseDirectory(_currentSettings);
+                    UpdateBatchSaveControls();
+                    await BatchAllLinksDialog.ShowAsync();
+                });
             }
             catch (Exception ex)
             {
@@ -1274,30 +1546,40 @@ namespace ErmiyaDesktop
             }
         }
 
+        private void UpdateBatchSaveControls()
+        {
+            if (SaveToCategoryComboBox != null) SaveToCategoryComboBox.IsEnabled = SaveToOneCategoryRadio?.IsChecked == true;
+            if (SaveToOneDirTextBox != null) SaveToOneDirTextBox.IsEnabled = SaveToOneDirRadio?.IsChecked == true;
+        }
+
+        private void BatchSaveMode_Changed(object sender, RoutedEventArgs e)
+        {
+            UpdateBatchSaveControls();
+        }
+
         private async void BatchAllLinksDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
         {
             var selected = BatchAllLinks.Where(l => l.IsSelected).ToList();
             if (selected.Count == 0) return;
 
             bool startImmediately = BatchStartImmediatelyCheck.IsChecked ?? false;
-            string defaultFolder = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + @"\Downloads\FoxLoader";
+            int failures = 0;
 
-            using var client = new HttpClient();
             foreach (var item in selected)
             {
-                string targetDir = defaultFolder;
-                if (SaveToOneDirRadio.IsChecked == true && !string.IsNullOrWhiteSpace(SaveToOneDirTextBox.Text))
+                string targetDir;
+                if (SaveToOneDirRadio.IsChecked == true)
                 {
-                    targetDir = SaveToOneDirTextBox.Text.Trim();
+                    targetDir = PathResolver.ResolveDownloadDirectory(_currentSettings, SaveToOneDirTextBox.Text, null, item.FileName);
                 }
                 else if (SaveToOneCategoryRadio.IsChecked == true)
                 {
                     var cat = (SaveToCategoryComboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "General";
-                    targetDir = System.IO.Path.Combine(defaultFolder, cat);
+                    targetDir = PathResolver.ResolveCategoryFolder(_currentSettings, cat);
                 }
                 else
                 {
-                    targetDir = System.IO.Path.Combine(defaultFolder, AutoDetectCategory(item.FileName));
+                    targetDir = PathResolver.ResolveCategoryFolder(_currentSettings, PathResolver.DetectCategory(item.FileName));
                 }
 
                 try
@@ -1308,12 +1590,21 @@ namespace ErmiyaDesktop
                         file_name = item.FileName,
                         save_path = targetDir,
                         start_immediately = startImmediately,
-                        queue = "Main Queue"
+                        queue = "main"
                     };
                     var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                    await client.PostAsync(FoxLoaderConfig.BaseUrl + "/add", content);
+                    var res = await _pollClient.PostAsync(FoxLoaderConfig.BaseUrl + "/add", content);
+                    if (!res.IsSuccessStatusCode) failures++;
                 }
-                catch { }
+                catch
+                {
+                    failures++;
+                }
+            }
+
+            if (failures > 0)
+            {
+                ShowNotification($"Added {selected.Count - failures} link(s); {failures} failed.", InfoBarSeverity.Warning);
             }
         }
 
@@ -1337,13 +1628,29 @@ namespace ErmiyaDesktop
 
         private async void TopMenuClear_Click(object sender, RoutedEventArgs e)
         {
-            using var client = new HttpClient();
-            var content = new StringContent("{}", Encoding.UTF8, "application/json");
-            await client.PostAsync(FoxLoaderConfig.BaseUrl + "/delete_completed", content);
+            try
+            {
+                var content = new StringContent("{}", Encoding.UTF8, "application/json");
+                var res = await _pollClient.PostAsync(FoxLoaderConfig.BaseUrl + "/delete_completed", content);
+                if (!res.IsSuccessStatusCode)
+                {
+                    ShowNotification($"Failed to remove completed items (HTTP {(int)res.StatusCode}).", InfoBarSeverity.Error);
+                    return;
+                }
 
-            var completed = Downloads.Where(d => d.Status == "Completed").ToList();
-            foreach (var c in completed) {
-                Downloads.Remove(c);
+                for (int i = _allDownloads.Count - 1; i >= 0; i--)
+                {
+                    if (PathResolver.IsCompletedStatus(_allDownloads[i].Status))
+                    {
+                        _downloadsById.Remove(_allDownloads[i].Id);
+                        _allDownloads.RemoveAt(i);
+                    }
+                }
+                ApplyFilter();
+            }
+            catch (Exception ex)
+            {
+                ShowNotification($"Failed to remove completed items: {ex.Message}", InfoBarSeverity.Error);
             }
         }
 
@@ -1633,33 +1940,34 @@ namespace ErmiyaDesktop
 
         private MenuFlyout CreateQueueContextFlyout(string queueId)
         {
+            var lm = LanguageManager.Instance;
             var flyout = new MenuFlyout();
 
-            var startItem = new MenuFlyoutItem { Text = "Start Queue", Tag = queueId, Icon = new FontIcon { Glyph = "\uE768" } };
+            var startItem = new MenuFlyoutItem { Text = lm.Get("Queue_Start", "Start Queue"), Tag = queueId, Icon = new FontIcon { Glyph = "\uE768" } };
             startItem.Click += QueueMenuStart_Click;
             flyout.Items.Add(startItem);
 
-            var stopItem = new MenuFlyoutItem { Text = "Stop Queue", Tag = queueId, Icon = new FontIcon { Glyph = "\uE769" } };
+            var stopItem = new MenuFlyoutItem { Text = lm.Get("Queue_Stop", "Stop Queue"), Tag = queueId, Icon = new FontIcon { Glyph = "\uE769" } };
             stopItem.Click += QueueMenuStop_Click;
             flyout.Items.Add(stopItem);
 
             flyout.Items.Add(new MenuFlyoutSeparator());
 
-            var editItem = new MenuFlyoutItem { Text = "Edit Queue...", Tag = queueId, Icon = new FontIcon { Glyph = "\uE70F" } };
+            var editItem = new MenuFlyoutItem { Text = lm.Get("Queue_Edit", "Edit Queue..."), Tag = queueId, Icon = new FontIcon { Glyph = "\uE70F" } };
             editItem.Click += QueueMenuEdit_Click;
             flyout.Items.Add(editItem);
 
-            var emptyItem = new MenuFlyoutItem { Text = "Empty Queue", Tag = queueId, Icon = new FontIcon { Glyph = "\uE74D" } };
+            var emptyItem = new MenuFlyoutItem { Text = lm.Get("Queue_Empty", "Empty Queue"), Tag = queueId, Icon = new FontIcon { Glyph = "\uE74D" } };
             emptyItem.Click += QueueMenuEmpty_Click;
             flyout.Items.Add(emptyItem);
 
-            var deleteItem = new MenuFlyoutItem { Text = "Delete Queue...", Tag = queueId, Icon = new FontIcon { Glyph = "\uE74D" } };
+            var deleteItem = new MenuFlyoutItem { Text = lm.Get("Queue_Delete", "Delete Queue..."), Tag = queueId, Icon = new FontIcon { Glyph = "\uE74D" } };
             deleteItem.Click += QueueMenuDelete_Click;
             flyout.Items.Add(deleteItem);
 
             flyout.Items.Add(new MenuFlyoutSeparator());
 
-            var createItem = new MenuFlyoutItem { Text = "Create New Queue...", Tag = queueId, Icon = new FontIcon { Glyph = "\uE710" } };
+            var createItem = new MenuFlyoutItem { Text = lm.Get("Queue_Create", "Create New Queue..."), Tag = queueId, Icon = new FontIcon { Glyph = "\uE710" } };
             createItem.Click += QueueMenuCreate_Click;
             flyout.Items.Add(createItem);
 
@@ -1676,16 +1984,19 @@ namespace ErmiyaDesktop
             }
         }
 
-        private async System.Threading.Tasks.Task SyncSettingsToCoreAsync()
+        private async Task<bool> SyncSettingsToCoreAsync()
         {
             try
             {
-                using var client = new HttpClient();
                 var json = JsonSerializer.Serialize(_currentSettings);
                 var content = new StringContent(json, Encoding.UTF8, "application/json");
-                await client.PostAsync(FoxLoaderConfig.BaseUrl + "/settings", content);
+                var res = await _pollClient.PostAsync(FoxLoaderConfig.BaseUrl + "/settings", content);
+                return res.IsSuccessStatusCode;
             }
-            catch { }
+            catch
+            {
+                return false;
+            }
         }
 
         private async void QueueMenuStart_Click(object sender, RoutedEventArgs e)
@@ -1749,59 +2060,61 @@ namespace ErmiyaDesktop
             var q = _currentSettings.Queues.FirstOrDefault(x => x.Id == queueId);
             if (q == null) return;
 
-            EditQueueDialog.XamlRoot = this.XamlRoot;
-            EditQueueDialog.Title = $"Edit Queue: {q.Name}";
-            EditQueueNameBox.Text = q.Name;
-            EditQueueMaxConcurrentBox.Value = q.MaxConcurrent > 0 ? q.MaxConcurrent : 3;
-            EditQueueAutoStopToggle.IsOn = q.StopOnEmpty;
-
-            EditQueuePowerActionCombo.SelectedIndex = q.PowerActionOnFinish switch
+            await EnqueueDialogAsync(async () =>
             {
-                "Shutdown" => 1,
-                "Sleep" => 2,
-                "Hibernate" => 3,
-                _ => 0
-            };
+                EditQueueDialog.XamlRoot = this.XamlRoot;
+                EditQueueDialog.Title = $"Edit Queue: {q.Name}";
+                EditQueueNameBox.Text = q.Name;
+                EditQueueMaxConcurrentBox.Value = q.MaxConcurrent > 0 ? q.MaxConcurrent : 3;
+                EditQueueAutoStopToggle.IsOn = q.StopOnEmpty;
 
-            bool hasStart = !string.IsNullOrEmpty(q.StartTime);
-            EditQueueSchedStartToggle.IsOn = hasStart;
-            EditQueueStartTimePicker.IsEnabled = hasStart;
-            if (TimeSpan.TryParse(q.StartTime, out var st)) EditQueueStartTimePicker.Time = st;
-            else EditQueueStartTimePicker.Time = new TimeSpan(2, 0, 0);
-
-            bool hasStop = !string.IsNullOrEmpty(q.StopTime);
-            EditQueueSchedStopToggle.IsOn = hasStop;
-            EditQueueStopTimePicker.IsEnabled = hasStop;
-            if (TimeSpan.TryParse(q.StopTime, out var sp)) EditQueueStopTimePicker.Time = sp;
-            else EditQueueStopTimePicker.Time = new TimeSpan(7, 0, 0);
-
-            var days = q.ActiveDays ?? new List<byte> { 1, 2, 3, 4, 5, 6, 7 };
-            EditQueueDayMon.IsChecked = days.Contains(1);
-            EditQueueDayTue.IsChecked = days.Contains(2);
-            EditQueueDayWed.IsChecked = days.Contains(3);
-            EditQueueDayThu.IsChecked = days.Contains(4);
-            EditQueueDayFri.IsChecked = days.Contains(5);
-            EditQueueDaySat.IsChecked = days.Contains(6);
-            EditQueueDaySun.IsChecked = days.Contains(7);
-
-            // Populate items list for download sequence reordering
-            _editingQueueItems.Clear();
-            var queueItems = _allDownloads.Where(d => MatchesQueue(d, q.Id)).ToList();
-            for (int i = 0; i < queueItems.Count; i++)
-            {
-                var item = queueItems[i];
-                _editingQueueItems.Add(new QueueOrderItemViewModel
+                EditQueuePowerActionCombo.SelectedIndex = q.PowerActionOnFinish switch
                 {
-                    OrderIndex = i + 1,
-                    Id = item.Id,
-                    FileName = item.FileName,
-                    TotalSizeText = item.TotalSizeText,
-                    Status = item.Status
-                });
-            }
-            EditQueueItemsListView.ItemsSource = _editingQueueItems;
+                    "Shutdown" => 1,
+                    "Sleep" => 2,
+                    "Hibernate" => 3,
+                    _ => 0
+                };
 
-            await EditQueueDialog.ShowAsync();
+                bool hasStart = !string.IsNullOrEmpty(q.StartTime);
+                EditQueueSchedStartToggle.IsOn = hasStart;
+                EditQueueStartTimePicker.IsEnabled = hasStart;
+                if (TimeSpan.TryParse(q.StartTime, out var st)) EditQueueStartTimePicker.Time = st;
+                else EditQueueStartTimePicker.Time = new TimeSpan(2, 0, 0);
+
+                bool hasStop = !string.IsNullOrEmpty(q.StopTime);
+                EditQueueSchedStopToggle.IsOn = hasStop;
+                EditQueueStopTimePicker.IsEnabled = hasStop;
+                if (TimeSpan.TryParse(q.StopTime, out var sp)) EditQueueStopTimePicker.Time = sp;
+                else EditQueueStopTimePicker.Time = new TimeSpan(7, 0, 0);
+
+                var days = q.ActiveDays ?? new List<byte> { 1, 2, 3, 4, 5, 6, 7 };
+                EditQueueDayMon.IsChecked = days.Contains(1);
+                EditQueueDayTue.IsChecked = days.Contains(2);
+                EditQueueDayWed.IsChecked = days.Contains(3);
+                EditQueueDayThu.IsChecked = days.Contains(4);
+                EditQueueDayFri.IsChecked = days.Contains(5);
+                EditQueueDaySat.IsChecked = days.Contains(6);
+                EditQueueDaySun.IsChecked = days.Contains(7);
+
+                _editingQueueItems.Clear();
+                var queueItems = _allDownloads.Where(d => MatchesQueue(d, q.Id)).ToList();
+                for (int i = 0; i < queueItems.Count; i++)
+                {
+                    var item = queueItems[i];
+                    _editingQueueItems.Add(new QueueOrderItemViewModel
+                    {
+                        OrderIndex = i + 1,
+                        Id = item.Id,
+                        FileName = item.FileName,
+                        TotalSizeText = item.TotalSizeText,
+                        Status = item.Status
+                    });
+                }
+                EditQueueItemsListView.ItemsSource = _editingQueueItems;
+
+                await EditQueueDialog.ShowAsync();
+            });
         }
 
         private void EditQueueSchedStartToggle_Toggled(object sender, RoutedEventArgs e)
@@ -1889,40 +2202,41 @@ namespace ErmiyaDesktop
             if (EditQueueDaySun.IsChecked == true) days.Add(7);
             q.ActiveDays = days.Count > 0 ? days : new List<byte> { 1, 2, 3, 4, 5, 6, 7 };
 
-            // Save settings to disk and sync with core
+            // Save settings to disk and verify core sync (W12).
             SettingsStorage.SaveToDisk(_currentSettings);
-            await SyncSettingsToCoreAsync();
+            bool syncOk = await SyncSettingsToCoreAsync();
 
-            // Apply reorder to Core
             var orderedIds = _editingQueueItems.Select(x => x.Id).ToList();
+            bool reorderOk = true;
             try
             {
-                using var client = new HttpClient();
                 var reorderPayload = new { queue_id = q.Id, item_ids = orderedIds };
                 var content = new StringContent(JsonSerializer.Serialize(reorderPayload), Encoding.UTF8, "application/json");
-                await client.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_reorder", content);
+                var res = await _pollClient.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_reorder", content);
+                reorderOk = res.IsSuccessStatusCode;
             }
-            catch { }
+            catch
+            {
+                reorderOk = false;
+            }
 
-            // Handle items unassigned/removed from this queue during editing
             var currentQItems = _allDownloads.Where(d => MatchesQueue(d, q.Id)).ToList();
             foreach (var item in currentQItems)
             {
                 if (!orderedIds.Contains(item.Id))
                 {
-                    item.Queue = "Main Queue";
                     try
                     {
-                        using var client = new HttpClient();
                         var mvPayload = new { item_id = item.Id, queue = "main" };
                         var mvContent = new StringContent(JsonSerializer.Serialize(mvPayload), Encoding.UTF8, "application/json");
-                        await client.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_move", mvContent);
+                        var res = await _pollClient.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_move", mvContent);
+                        if (res.IsSuccessStatusCode) item.Queue = "main";
+                        else syncOk = false;
                     }
-                    catch { }
+                    catch { syncOk = false; }
                 }
             }
 
-            // Sync item names if queue name changed
             if (oldName != q.Name)
             {
                 foreach (var item in _allDownloads)
@@ -1937,7 +2251,14 @@ namespace ErmiyaDesktop
             RefreshQueuesInSidebar();
             PopulateQueueComboBoxes();
             ApplyFilter();
-            ShowNotification($"Queue '{q.Name}' updated successfully.", InfoBarSeverity.Success);
+            if (syncOk && reorderOk)
+            {
+                ShowNotification($"Queue '{q.Name}' updated successfully.", InfoBarSeverity.Success);
+            }
+            else
+            {
+                ShowNotification($"Queue '{q.Name}' saved locally, but live sync with core failed.", InfoBarSeverity.Warning);
+            }
         }
 
         private async void QueueMenuEmpty_Click(object sender, RoutedEventArgs e)
@@ -1947,9 +2268,12 @@ namespace ErmiyaDesktop
             var q = _currentSettings.Queues.FirstOrDefault(x => x.Id == queueId);
             if (q == null) return;
 
-            EmptyQueueDialog.XamlRoot = this.XamlRoot;
-            EmptyQueuePromptText.Text = $"Are you sure you want to empty queue '{q.Name}'?";
-            await EmptyQueueDialog.ShowAsync();
+            await EnqueueDialogAsync(async () =>
+            {
+                EmptyQueueDialog.XamlRoot = this.XamlRoot;
+                EmptyQueuePromptText.Text = $"Are you sure you want to empty queue '{q.Name}'?";
+                await EmptyQueueDialog.ShowAsync();
+            });
         }
 
         private async void EmptyQueueDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
@@ -1959,17 +2283,25 @@ namespace ErmiyaDesktop
 
             try
             {
-                using var client = new HttpClient();
                 var payload = new { queue_id = q.Id };
                 var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                await client.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_empty", content);
+                var res = await _pollClient.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_empty", content);
+                if (!res.IsSuccessStatusCode)
+                {
+                    ShowNotification($"Failed to empty queue '{q.Name}' (HTTP {(int)res.StatusCode}).", InfoBarSeverity.Error);
+                    return;
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ShowNotification($"Failed to empty queue '{q.Name}': {ex.Message}", InfoBarSeverity.Error);
+                return;
+            }
 
             var matching = _allDownloads.Where(d => MatchesQueue(d, q.Id)).ToList();
             foreach (var item in matching)
             {
-                item.Queue = "Main Queue";
+                item.Queue = "main";
             }
 
             ApplyFilter();
@@ -1990,25 +2322,28 @@ namespace ErmiyaDesktop
             var q = _currentSettings.Queues.FirstOrDefault(x => x.Id == queueId);
             if (q == null) return;
 
-            DeleteQueueDialog.XamlRoot = this.XamlRoot;
-            DeleteQueuePromptText.Text = $"Are you sure you want to delete queue '{q.Name}'?";
-
-            DeleteQueueTargetCombo.Items.Clear();
-            foreach (var other in _currentSettings.Queues)
+            await EnqueueDialogAsync(async () =>
             {
-                if (other.Id != queueId)
+                DeleteQueueDialog.XamlRoot = this.XamlRoot;
+                DeleteQueuePromptText.Text = $"Are you sure you want to delete queue '{q.Name}'?";
+
+                DeleteQueueTargetCombo.Items.Clear();
+                foreach (var other in _currentSettings.Queues)
                 {
-                    DeleteQueueTargetCombo.Items.Add(new ComboBoxItem { Content = other.Name, Tag = other.Id });
+                    if (other.Id != queueId)
+                    {
+                        DeleteQueueTargetCombo.Items.Add(new ComboBoxItem { Content = other.Name, Tag = other.Id });
+                    }
                 }
-            }
-            if (DeleteQueueTargetCombo.Items.Count > 0) DeleteQueueTargetCombo.SelectedIndex = 0;
+                if (DeleteQueueTargetCombo.Items.Count > 0) DeleteQueueTargetCombo.SelectedIndex = 0;
 
-            DeleteQueueKeepFilesRadio.IsChecked = true;
-            DeleteQueueTransferRadio.IsChecked = false;
-            DeleteQueueWithFilesRadio.IsChecked = false;
-            DeleteQueueTargetCombo.IsEnabled = false;
+                DeleteQueueKeepFilesRadio.IsChecked = true;
+                DeleteQueueTransferRadio.IsChecked = false;
+                DeleteQueueWithFilesRadio.IsChecked = false;
+                DeleteQueueTargetCombo.IsEnabled = false;
 
-            await DeleteQueueDialog.ShowAsync();
+                await DeleteQueueDialog.ShowAsync();
+            });
         }
 
         private void DeleteQueueTransferRadio_Checked(object sender, RoutedEventArgs e)
@@ -2027,62 +2362,64 @@ namespace ErmiyaDesktop
             if (q == null) return;
 
             var queueItems = _allDownloads.Where(d => MatchesQueue(d, q.Id)).ToList();
+            int failures = 0;
 
-            if (DeleteQueueWithFilesRadio.IsChecked == true)
+            if (DeleteQueueWithFilesRadio.IsChecked == true || DeleteQueueKeepFilesRadio.IsChecked == true)
             {
-                using var client = new HttpClient();
+                bool deleteFromDisk = DeleteQueueWithFilesRadio.IsChecked == true;
                 foreach (var item in queueItems)
                 {
                     try
                     {
-                        var payload = new { id = item.Id, delete_from_disk = true };
+                        var payload = new { id = item.Id, delete_from_disk = deleteFromDisk };
                         var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                        await client.PostAsync(FoxLoaderConfig.BaseUrl + "/delete", content);
+                        var res = await _pollClient.PostAsync(FoxLoaderConfig.BaseUrl + "/delete", content);
+                        if (res.IsSuccessStatusCode)
+                        {
+                            _downloadsById.Remove(item.Id);
+                            _allDownloads.Remove(item);
+                            Downloads.Remove(item);
+                        }
+                        else
+                        {
+                            failures++;
+                        }
                     }
-                    catch { }
-                    _allDownloads.Remove(item);
-                    Downloads.Remove(item);
-                }
-            }
-            else if (DeleteQueueKeepFilesRadio.IsChecked == true)
-            {
-                using var client = new HttpClient();
-                foreach (var item in queueItems)
-                {
-                    try
+                    catch
                     {
-                        var payload = new { id = item.Id, delete_from_disk = false };
-                        var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                        await client.PostAsync(FoxLoaderConfig.BaseUrl + "/delete", content);
+                        failures++;
                     }
-                    catch { }
-                    _allDownloads.Remove(item);
-                    Downloads.Remove(item);
                 }
             }
             else if (DeleteQueueTransferRadio.IsChecked == true)
             {
                 string targetQId = (DeleteQueueTargetCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "main";
-                var targetQ = _currentSettings.Queues.FirstOrDefault(x => x.Id == targetQId);
-                string targetQName = targetQ?.Name ?? "Main Queue";
-
-                using var client = new HttpClient();
                 foreach (var item in queueItems)
                 {
                     try
                     {
                         var payload = new { item_id = item.Id, queue = targetQId };
                         var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                        await client.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_move", content);
+                        var res = await _pollClient.PostAsync(FoxLoaderConfig.BaseUrl + "/queue_move", content);
+                        if (res.IsSuccessStatusCode) item.Queue = targetQId;
+                        else failures++;
                     }
-                    catch { }
-                    item.Queue = targetQName;
+                    catch
+                    {
+                        failures++;
+                    }
                 }
+            }
+
+            if (failures > 0)
+            {
+                ShowNotification($"Failed updating {failures} item(s) while deleting queue '{q.Name}'. Queue kept to prevent drift.", InfoBarSeverity.Error);
+                return;
             }
 
             _currentSettings.Queues.Remove(q);
             SettingsStorage.SaveToDisk(_currentSettings);
-            await SyncSettingsToCoreAsync();
+            bool syncOk = await SyncSettingsToCoreAsync();
 
             if (_currentFilter == $"queue_{q.Id}")
             {
@@ -2093,25 +2430,34 @@ namespace ErmiyaDesktop
             RefreshQueuesInSidebar();
             PopulateQueueComboBoxes();
             ApplyFilter();
-            ShowNotification($"Queue '{q.Name}' deleted.", InfoBarSeverity.Informational);
+            ShowNotification(
+                syncOk ? $"Queue '{q.Name}' deleted." : $"Queue '{q.Name}' deleted locally; live sync with core failed.",
+                syncOk ? InfoBarSeverity.Informational : InfoBarSeverity.Warning);
         }
 
         private async void QueueMenuCreate_Click(object sender, RoutedEventArgs e)
         {
-            CreateQueueDialog.XamlRoot = this.XamlRoot;
-            NewQueueNameBox.Text = string.Empty;
-            NewQueueMaxConcurrentBox.Value = 3;
-            NewQueueAutoStopToggle.IsOn = true;
-            NewQueuePowerActionCombo.SelectedIndex = 0;
-            NewQueueSchedStartToggle.IsOn = false;
-            NewQueueSchedStopToggle.IsOn = false;
-            await CreateQueueDialog.ShowAsync();
+            await EnqueueDialogAsync(async () =>
+            {
+                CreateQueueDialog.XamlRoot = this.XamlRoot;
+                NewQueueNameBox.Text = string.Empty;
+                NewQueueMaxConcurrentBox.Value = 3;
+                NewQueueAutoStopToggle.IsOn = true;
+                NewQueuePowerActionCombo.SelectedIndex = 0;
+                NewQueueSchedStartToggle.IsOn = false;
+                NewQueueSchedStopToggle.IsOn = false;
+                await CreateQueueDialog.ShowAsync();
+            });
         }
 
         private async void CreateQueueDialog_PrimaryButtonClick(ContentDialog sender, ContentDialogButtonClickEventArgs args)
         {
             string name = NewQueueNameBox.Text.Trim();
-            if (string.IsNullOrWhiteSpace(name)) return;
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                args.Cancel = true;
+                return;
+            }
 
             string rawId = System.Text.RegularExpressions.Regex.Replace(name.ToLower(), @"[^a-z0-9]", "_");
             if (string.IsNullOrEmpty(rawId) || _currentSettings.Queues.Any(x => x.Id == rawId))
@@ -2136,7 +2482,7 @@ namespace ErmiyaDesktop
 
             _currentSettings.Queues.Add(newQueue);
             SettingsStorage.SaveToDisk(_currentSettings);
-            await SyncSettingsToCoreAsync();
+            bool syncOk = await SyncSettingsToCoreAsync();
 
             RefreshQueuesInSidebar();
             PopulateQueueComboBoxes();
@@ -2149,7 +2495,9 @@ namespace ErmiyaDesktop
                 ApplyFilter();
             }
 
-            ShowNotification($"Queue '{name}' created successfully.", InfoBarSeverity.Success);
+            ShowNotification(
+                syncOk ? $"Queue '{name}' created successfully." : $"Queue '{name}' saved locally; live sync with core failed.",
+                syncOk ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
         }
 
         #endregion
@@ -2165,46 +2513,6 @@ namespace ErmiyaDesktop
         
         [JsonPropertyName("file_name")]
         public string FileName { get; set; } = string.Empty;
-    }
-
-    public class ChunkStatus {
-        [JsonPropertyName("start")]
-        public ulong Start { get; set; }
-        
-        [JsonPropertyName("end")]
-        public ulong End { get; set; }
-        
-        [JsonPropertyName("downloaded")]
-        public ulong Downloaded { get; set; }
-    }
-
-    public class JobStatus {
-        [JsonPropertyName("id")]
-        public ulong Id { get; set; }
-        
-        [JsonPropertyName("url")]
-        public string Url { get; set; } = string.Empty;
-        
-        [JsonPropertyName("file_name")]
-        public string FileName { get; set; } = string.Empty;
-        
-        [JsonPropertyName("save_path")]
-        public string SavePath { get; set; } = string.Empty;
-
-        [JsonPropertyName("queue")]
-        public string Queue { get; set; } = "main";
-        
-        [JsonPropertyName("total_size")]
-        public ulong? TotalSize { get; set; }
-        
-        [JsonPropertyName("downloaded")]
-        public ulong Downloaded { get; set; }
-        
-        [JsonPropertyName("status_text")]
-        public string StatusText { get; set; } = string.Empty;
-
-        [JsonPropertyName("chunks")]
-        public ChunkStatus[] Chunks { get; set; } = Array.Empty<ChunkStatus>();
     }
 
     [Microsoft.UI.Xaml.Data.Bindable]
@@ -2283,8 +2591,30 @@ namespace ErmiyaDesktop
         }
 
         public ulong? TotalSize { get; set; }
+        public ulong DownloadedBytes { get; set; }
+        public long? RemainingSeconds { get; set; }
 
-        private string _speedText = "0 MB/s";
+        private DateTimeOffset? _lastTryAt;
+        public DateTimeOffset? LastTryAt
+        {
+            get => _lastTryAt;
+            set
+            {
+                _lastTryAt = value;
+                PropertyChanged?.Invoke(this, new(nameof(LastTryAt)));
+                PropertyChanged?.Invoke(this, new(nameof(LastTryText)));
+            }
+        }
+        public string LastTryText => _lastTryAt.HasValue ? _lastTryAt.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm") : "--";
+
+        private string _resumeCapabilityText = "Unknown";
+        public string ResumeCapabilityText
+        {
+            get => _resumeCapabilityText;
+            set { _resumeCapabilityText = value; PropertyChanged?.Invoke(this, new(nameof(ResumeCapabilityText))); }
+        }
+
+        private string _speedText = "0 B/s";
         public string SpeedText 
         { 
             get => _speedText; 

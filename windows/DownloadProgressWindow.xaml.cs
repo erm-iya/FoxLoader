@@ -1,20 +1,23 @@
 using System;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using ErmiyaDesktop.Localization;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 
 namespace ErmiyaDesktop
 {
     public sealed partial class DownloadProgressWindow : Window
     {
         private readonly DownloadItemViewModel _item;
-        private readonly DispatcherTimer _pollTimer;
-        private readonly HttpClient _http = new();
+        private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(5) };
         private bool _completedHandled = false;
+        private bool _hideWarned = false;
 
         public DownloadProgressWindow(DownloadItemViewModel item)
         {
@@ -25,7 +28,6 @@ namespace ErmiyaDesktop
             SetTitleBar(AppTitleBar);
             AppWindow.SetIcon("Assets/AppIcon.ico");
 
-            // Apply active theme
             try
             {
                 if (this.Content is FrameworkElement root)
@@ -35,29 +37,60 @@ namespace ErmiyaDesktop
             }
             catch { }
 
-            // DPI-aware sizing and screen centering
-            ApplyDpiAndCenter(600, 460);
+            ApplyDpiAndCenter(620, 480);
 
-            // Populate initial metadata
+            LanguageManager.Instance.LanguageChanged += OnLanguageChanged;
+            ApplyLanguage();
+
             HeaderFileNameText.Text = _item.FileName;
             HeaderUrlText.Text = _item.Url;
-            SaveToValText.Text = System.IO.Path.Combine(_item.SavePath, _item.FileName);
+            SaveToValText.Text = Path.Combine(_item.SavePath, _item.FileName);
             ChunksItemsControl.ItemsSource = _item.Chunks;
 
+            // Subscribe to shared MainPage status updates instead of polling /status per window (W16).
+            _item.PropertyChanged += OnItemPropertyChanged;
             UpdateUIFromItem();
-
-            // Background polling for this specific download
-            _pollTimer = new DispatcherTimer
-            {
-                Interval = TimeSpan.FromMilliseconds(750)
-            };
-            _pollTimer.Tick += PollTimer_Tick;
-            _pollTimer.Start();
 
             this.Closed += (s, e) =>
             {
-                _pollTimer.Stop();
+                _item.PropertyChanged -= OnItemPropertyChanged;
+                LanguageManager.Instance.LanguageChanged -= OnLanguageChanged;
             };
+        }
+
+        private void OnLanguageChanged(object? sender, EventArgs e)
+        {
+            DispatcherQueue.TryEnqueue(ApplyLanguage);
+        }
+
+        private void ApplyLanguage()
+        {
+            var lm = LanguageManager.Instance;
+            if (this.Content is FrameworkElement root)
+            {
+                root.FlowDirection = lm.CurrentFlowDirection;
+            }
+            AppTitleBar.Title = lm.Get("Progress_Title", "Download Status");
+            TabStatusItem.Header = lm.Get("Progress_TabStatus", "Download status");
+            TabSpeedItem.Header = lm.Get("Progress_TabSpeed", "Speed limiter");
+            TabCompletionItem.Header = lm.Get("Progress_TabCompletion", "Options on completion");
+            StatusLabelText.Text = lm.Get("Progress_Status", "Status:");
+            FileSizeLabelText.Text = lm.Get("Progress_FileSize", "File size:");
+            DownloadedLabelText.Text = lm.Get("Progress_Downloaded", "Downloaded:");
+            TransferRateLabelText.Text = lm.Get("Progress_TransferRate", "Transfer rate:");
+            TimeLeftLabelText.Text = lm.Get("Progress_TimeLeft", "Time left:");
+            ResumeCapLabelText.Text = lm.Get("Progress_ResumeCap", "Resume capability:");
+            SaveToLabelText.Text = lm.Get("Progress_SaveTo", "Save to:");
+            OpenFileBtn.Content = lm.Get("Progress_OpenFile", "Open File");
+            OpenFolderBtn.Content = lm.Get("Progress_OpenFolder", "Open Folder");
+            CancelBtn.Content = lm.Get("Progress_Cancel", "Cancel");
+            HideBtn.Content = lm.Get("Progress_Hide", "Hide");
+            UpdateUIFromItem();
+        }
+
+        private void OnItemPropertyChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            DispatcherQueue.TryEnqueue(UpdateUIFromItem);
         }
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -93,22 +126,31 @@ namespace ErmiyaDesktop
 
         private void UpdateUIFromItem()
         {
+            var lm = LanguageManager.Instance;
+            HeaderFileNameText.Text = _item.FileName;
+            SaveToValText.Text = Path.Combine(_item.SavePath, _item.FileName);
             StatusValText.Text = _item.Status;
-            FileSizeValText.Text = _item.TotalSizeText;
-            DownloadedValText.Text = $"{_item.TotalSizeText} ({_item.PercentageText})";
+            FileSizeValText.Text = _item.TotalSize.HasValue
+                ? PathResolver.FormatBytes(_item.TotalSize.Value)
+                : lm.Get("Status_Unknown", "Unknown");
+            DownloadedValText.Text = $"{PathResolver.FormatBytes(_item.DownloadedBytes)} ({_item.PercentageText})";
             TransferRateValText.Text = _item.SpeedText;
             TimeLeftValText.Text = _item.RemainingText;
+            ResumeCapabilityValText.Text = string.IsNullOrWhiteSpace(_item.ResumeCapabilityText)
+                ? lm.Get("Status_Unknown", "Unknown")
+                : _item.ResumeCapabilityText;
 
             OverallProgressBar.Value = Math.Max(0, Math.Min(100, _item.Progress));
             PercentText.Text = _item.PercentageText;
             Title = $"{_item.PercentageText} - {_item.FileName}";
 
-            bool isCompleted = _item.Status.Equals("Completed", StringComparison.OrdinalIgnoreCase);
-            bool isPaused = _item.Status.StartsWith("Paused", StringComparison.OrdinalIgnoreCase);
+            bool isCompleted = PathResolver.IsCompletedStatus(_item.Status);
+            bool isPaused = PathResolver.IsPausedStatus(_item.Status);
 
             if (isCompleted)
             {
                 PauseResumeBtn.Visibility = Visibility.Collapsed;
+                CancelBtn.Visibility = Visibility.Collapsed;
                 OpenFileBtn.Visibility = Visibility.Visible;
                 HandleCompletionOptions();
             }
@@ -116,39 +158,19 @@ namespace ErmiyaDesktop
             {
                 OpenFileBtn.Visibility = Visibility.Collapsed;
                 PauseResumeBtn.Visibility = Visibility.Visible;
-                PauseResumeBtn.Content = isPaused ? "Resume" : "Pause";
+                CancelBtn.Visibility = Visibility.Visible;
+                CancelBtn.IsEnabled = true;
+                PauseResumeBtn.Content = isPaused
+                    ? lm.Get("Progress_ResumeBtn", "Resume")
+                    : lm.Get("Progress_Pause", "Pause");
             }
         }
 
-        private async void PollTimer_Tick(object? sender, object e)
+        private void ShowNotice(string message, InfoBarSeverity severity)
         {
-            try
-            {
-                var response = await _http.GetAsync(FoxLoaderConfig.BaseUrl + "/status");
-                if (response.IsSuccessStatusCode)
-                {
-                    var json = await response.Content.ReadAsStringAsync();
-                    var statuses = JsonSerializer.Deserialize<JobStatus[]>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                    if (statuses == null) return;
-
-                    foreach (var s in statuses)
-                    {
-                        if (s.Id == _item.Id)
-                        {
-                            _item.Status = s.StatusText;
-                            if (s.TotalSize.HasValue && s.TotalSize.Value > 0)
-                            {
-                                _item.Progress = ((double)s.Downloaded / s.TotalSize.Value) * 100;
-                                _item.PercentageText = $"{_item.Progress:F1}%";
-                                _item.TotalSizeText = $"{(s.TotalSize.Value / (1024.0 * 1024.0)):F2} MB";
-                            }
-                            UpdateUIFromItem();
-                            break;
-                        }
-                    }
-                }
-            }
-            catch { }
+            ActionNoticeBar.Message = message;
+            ActionNoticeBar.Severity = severity;
+            ActionNoticeBar.IsOpen = true;
         }
 
         private void HandleCompletionOptions()
@@ -156,14 +178,11 @@ namespace ErmiyaDesktop
             if (_completedHandled) return;
             _completedHandled = true;
 
-            var fullPath = System.IO.Path.Combine(_item.SavePath, _item.FileName);
+            var fullPath = Path.Combine(_item.SavePath, _item.FileName);
 
             if (OptionOpenFileCheck.IsChecked == true && File.Exists(fullPath))
             {
-                try
-                {
-                    Process.Start(new ProcessStartInfo { FileName = fullPath, UseShellExecute = true });
-                }
+                try { Process.Start(new ProcessStartInfo { FileName = fullPath, UseShellExecute = true }); }
                 catch { }
             }
 
@@ -172,13 +191,9 @@ namespace ErmiyaDesktop
                 try
                 {
                     if (File.Exists(fullPath))
-                    {
                         Process.Start("explorer.exe", $"/select,\"{fullPath}\"");
-                    }
                     else if (Directory.Exists(_item.SavePath))
-                    {
                         Process.Start("explorer.exe", $"\"{_item.SavePath}\"");
-                    }
                 }
                 catch { }
             }
@@ -202,61 +217,103 @@ namespace ErmiyaDesktop
         {
             try
             {
-                bool isPaused = _item.Status.StartsWith("Paused", StringComparison.OrdinalIgnoreCase);
+                bool isPaused = PathResolver.IsPausedStatus(_item.Status);
                 string endpoint = isPaused ? "/resume" : "/pause";
                 var payload = new { id = _item.Id };
                 var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                await _http.PostAsync(FoxLoaderConfig.BaseUrl + endpoint, content);
+                var res = await _http.PostAsync(FoxLoaderConfig.BaseUrl + endpoint, content);
+                if (!res.IsSuccessStatusCode)
+                {
+                    ShowNotice($"Action rejected (HTTP {(int)res.StatusCode}).", InfoBarSeverity.Error);
+                    return;
+                }
 
-                _item.Status = isPaused ? "Connecting..." : "Paused";
+                _item.Status = isPaused ? "Resuming..." : "Paused";
                 UpdateUIFromItem();
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ShowNotice($"Core unreachable: {ex.Message}", InfoBarSeverity.Error);
+            }
         }
 
         private async void CancelBtn_Click(object sender, RoutedEventArgs e)
         {
+            if (PathResolver.IsCompletedStatus(_item.Status)) return;
+
+            var settings = SettingsStorage.LoadFromDisk();
+            bool deleteFiles = settings?.Engine?.DeleteFileOnCancel ?? false;
+
+            var confirm = new ContentDialog
+            {
+                Title = LanguageManager.Instance.Get("Progress_Cancel", "Cancel Download"),
+                Content = deleteFiles
+                    ? "Cancel this download and remove its partial file from disk?"
+                    : "Cancel this download and remove it from the active list?",
+                PrimaryButtonText = LanguageManager.Instance.Get("Common_Delete", "Cancel Download"),
+                CloseButtonText = LanguageManager.Instance.Get("Common_Cancel", "Keep Downloading"),
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = (this.Content as FrameworkElement)?.XamlRoot
+            };
+
+            var choice = await confirm.ShowAsync();
+            if (choice != ContentDialogResult.Primary) return;
+
             try
             {
-                var payload = new { id = _item.Id };
+                var payload = new { id = _item.Id, delete_from_disk = deleteFiles };
                 var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                await _http.PostAsync(FoxLoaderConfig.BaseUrl + "/pause", content);
+                var res = await _http.PostAsync(FoxLoaderConfig.BaseUrl + "/delete", content);
+                if (!res.IsSuccessStatusCode)
+                {
+                    ShowNotice($"Cancel failed (HTTP {(int)res.StatusCode}).", InfoBarSeverity.Error);
+                    return;
+                }
+                this.Close();
             }
-            catch { }
-            this.Close();
+            catch (Exception ex)
+            {
+                ShowNotice($"Cancel failed: {ex.Message}", InfoBarSeverity.Error);
+            }
         }
 
         private void HideBtn_Click(object sender, RoutedEventArgs e)
         {
+            bool hasPendingAction = !PathResolver.IsCompletedStatus(_item.Status) &&
+                (OptionShutdownCheck.IsChecked == true ||
+                 OptionSleepCheck.IsChecked == true ||
+                 OptionOpenFileCheck.IsChecked == true ||
+                 OptionOpenFolderCheck.IsChecked == true);
+
+            if (hasPendingAction && !_hideWarned)
+            {
+                _hideWarned = true;
+                ShowNotice("Completion actions run while this window stays open. Click Hide again to close anyway.", InfoBarSeverity.Warning);
+                return;
+            }
+
             this.Close();
         }
 
         private void OpenFileBtn_Click(object sender, RoutedEventArgs e)
         {
-            var fullPath = System.IO.Path.Combine(_item.SavePath, _item.FileName);
+            var fullPath = Path.Combine(_item.SavePath, _item.FileName);
             if (File.Exists(fullPath))
             {
-                try
-                {
-                    Process.Start(new ProcessStartInfo { FileName = fullPath, UseShellExecute = true });
-                }
+                try { Process.Start(new ProcessStartInfo { FileName = fullPath, UseShellExecute = true }); }
                 catch { }
             }
         }
 
         private void OpenFolderBtn_Click(object sender, RoutedEventArgs e)
         {
-            var fullPath = System.IO.Path.Combine(_item.SavePath, _item.FileName);
+            var fullPath = Path.Combine(_item.SavePath, _item.FileName);
             try
             {
                 if (File.Exists(fullPath))
-                {
                     Process.Start("explorer.exe", $"/select,\"{fullPath}\"");
-                }
                 else if (Directory.Exists(_item.SavePath))
-                {
                     Process.Start("explorer.exe", $"\"{_item.SavePath}\"");
-                }
             }
             catch { }
         }
@@ -270,13 +327,23 @@ namespace ErmiyaDesktop
         {
             try
             {
-                ulong limitBytes = JobSpeedLimiterToggle.IsOn ? (ulong)(JobSpeedLimitBox.Value * 1024.0) : 0;
+                ulong limitBytes = JobSpeedLimiterToggle.IsOn ? (ulong)Math.Max(0, JobSpeedLimitBox.Value * 1024.0) : 0;
                 var payload = new { id = _item.Id, speed_limit = limitBytes };
                 var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-                // Inform core if per-job speed limit endpoint is available
-                await _http.PostAsync(FoxLoaderConfig.BaseUrl + "/speed_limit", content);
+                var res = await _http.PostAsync(FoxLoaderConfig.BaseUrl + "/speed_limit", content);
+                if (!res.IsSuccessStatusCode)
+                {
+                    ShowNotice($"Speed limit rejected (HTTP {(int)res.StatusCode}).", InfoBarSeverity.Error);
+                }
+                else
+                {
+                    ShowNotice(limitBytes > 0 ? $"Limit applied: {JobSpeedLimitBox.Value:0} KB/s" : "Speed limit cleared.", InfoBarSeverity.Success);
+                }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                ShowNotice($"Speed limit error: {ex.Message}", InfoBarSeverity.Error);
+            }
         }
     }
 }

@@ -24,37 +24,35 @@ namespace ErmiyaDesktop
             LoadConfig();
         }
 
+        /// <summary>
+        /// Reads the effective loopback port from the single profile owner lock if present,
+        /// otherwise falls back to the canonical ~/.FoxLoader/settings.json file (S02, S03).
+        /// </summary>
         public static void LoadConfig()
         {
             try
             {
-                string[] candidatePaths = {
-                    Path.Combine(AppContext.BaseDirectory, "settings.json"),
-                    Path.Combine(Directory.GetCurrentDirectory(), "settings.json"),
-                    Path.Combine(Directory.GetCurrentDirectory(), "..", "settings.json"),
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".FoxLoader", "settings.json")
-                };
-
-                foreach (var path in candidatePaths)
+                var livePort = SettingsStorage.TryReadLiveOwnerPort();
+                if (livePort.HasValue)
                 {
-                    if (File.Exists(path))
+                    _port = livePort.Value;
+                    return;
+                }
+
+                var settingsPath = Path.Combine(SettingsStorage.ProfileDirectory, "settings.json");
+                if (File.Exists(settingsPath))
+                {
+                    var content = File.ReadAllText(settingsPath).TrimStart('\uFEFF');
+                    using var doc = JsonDocument.Parse(content);
+                    if (doc.RootElement.TryGetProperty("port", out var portEl) && portEl.TryGetUInt16(out var p) && p >= 1024)
                     {
-                        var content = File.ReadAllText(path);
-                        using var doc = JsonDocument.Parse(content);
-                        if (doc.RootElement.TryGetProperty("port", out var portEl) && portEl.TryGetUInt16(out var p))
-                        {
-                            if (p >= 1024)
-                            {
-                                _port = p;
-                                return;
-                            }
-                        }
+                        _port = p;
                     }
                 }
             }
             catch
             {
-                // Fallback to default port on read failure
+                // Keep default port on read failure.
             }
         }
     }

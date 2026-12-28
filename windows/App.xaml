@@ -10,7 +10,8 @@
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
                 <!-- Other merged dictionaries here -->
             </ResourceDictionary.MergedDictionaries>
-            <!-- Other app resources here -->
+            <!-- Shared converters available to all windows (W01) -->
+            <local:ProgressWidthConverter x:Key="WidthConverter"/>
         </ResourceDictionary>
     </Application.Resources>
 </Application>

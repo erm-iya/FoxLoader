@@ -1,0 +1,10 @@
+{
+  "name": "foxloader-extension-tests",
+  "private": true,
+  "scripts": {
+    "test": "node --test links.test.cjs",
+    "test:contracts": "node --test contracts.test.cjs",
+    "test:all": "node --test links.test.cjs contracts.test.cjs handoff.test.cjs media_a11y.test.cjs"
+  },
+  "devDependencies": { "jsdom": "31.3.0" }
+}

@@ -8,25 +8,22 @@ namespace ErmiyaDesktop
 {
     public static class SettingsStorage
     {
+        public static string ProfileDirectory
+        {
+            get
+            {
+                var overrideDir = Environment.GetEnvironmentVariable("FOXLOADER_PROFILE_DIR");
+                if (!string.IsNullOrWhiteSpace(overrideDir) && Path.IsPathRooted(overrideDir))
+                {
+                    return overrideDir.Trim();
+                }
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".FoxLoader");
+            }
+        }
+
         public static string ResolveSettingsFilePath()
         {
-            var candidates = new List<string>
-            {
-                @"D:\Project\Ermiya_Download_Manager\settings.json",
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".FoxLoader", "settings.json"),
-                Path.Combine(AppContext.BaseDirectory, "settings.json"),
-                Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "settings.json"))
-            };
-
-            foreach (var candidate in candidates)
-            {
-                if (File.Exists(candidate))
-                {
-                    return candidate;
-                }
-            }
-
-            var defaultPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".FoxLoader");
+            var defaultPath = ProfileDirectory;
             if (!Directory.Exists(defaultPath))
             {
                 Directory.CreateDirectory(defaultPath);
@@ -34,14 +31,33 @@ namespace ErmiyaDesktop
             return Path.Combine(defaultPath, "settings.json");
         }
 
-        public static AppSettingsModel LoadFromDisk()
+        public static ushort? TryReadLiveOwnerPort()
         {
             try
             {
-                var filePath = ResolveSettingsFilePath();
-                if (File.Exists(filePath))
+                var lockPath = Path.Combine(ProfileDirectory, "owner.lock");
+                if (!File.Exists(lockPath)) return null;
+                var json = File.ReadAllText(lockPath);
+                using var doc = JsonDocument.Parse(json);
+                if (doc.RootElement.TryGetProperty("port", out var portEl) && portEl.TryGetUInt16(out var p) && p >= 1024)
                 {
-                    var json = File.ReadAllText(filePath);
+                    return p;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static AppSettingsModel LoadFromDisk()
+        {
+            var filePath = ResolveSettingsFilePath();
+            var bakPath = filePath + ".bak";
+            foreach (var candidate in new[] { filePath, bakPath })
+            {
+                try
+                {
+                    if (!File.Exists(candidate)) continue;
+                    var json = File.ReadAllText(candidate).TrimStart('\uFEFF');
                     var settings = JsonSerializer.Deserialize<AppSettingsModel>(json, new JsonSerializerOptions
                     {
                         PropertyNameCaseInsensitive = true,
@@ -59,10 +75,10 @@ namespace ErmiyaDesktop
                         return settings;
                     }
                 }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Failed to load settings from disk: {ex.Message}");
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"Failed to load settings from {candidate}: {ex.Message}");
+                }
             }
 
             return new AppSettingsModel();
@@ -72,39 +88,23 @@ namespace ErmiyaDesktop
         {
             if (settings == null) return;
 
-            try
+            var options = new JsonSerializerOptions { WriteIndented = true };
+            var json = JsonSerializer.Serialize(settings, options);
+            var primaryPath = ResolveSettingsFilePath();
+            var primaryDir = Path.GetDirectoryName(primaryPath)!;
+            if (!Directory.Exists(primaryDir))
             {
-                var options = new JsonSerializerOptions
-                {
-                    WriteIndented = true
-                };
-                var json = JsonSerializer.Serialize(settings, options);
-
-                // 1. Primary target file
-                var primaryPath = ResolveSettingsFilePath();
-                var primaryDir = Path.GetDirectoryName(primaryPath);
-                if (!string.IsNullOrEmpty(primaryDir) && !Directory.Exists(primaryDir))
-                {
-                    try { Directory.CreateDirectory(primaryDir); } catch {}
-                }
-                try { File.WriteAllText(primaryPath, json); } catch {}
-
-                // 2. Also keep a synced backup in ~/.FoxLoader/settings.json
-                var userFoxLoaderDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".FoxLoader");
-                try { Directory.CreateDirectory(userFoxLoaderDir); } catch {}
-                try { File.WriteAllText(Path.Combine(userFoxLoaderDir, "settings.json"), json); } catch {}
-
-                // 3. If running inside project tree, sync to project root as well
-                var projectRootFile = @"D:\Project\Ermiya_Download_Manager\settings.json";
-                if (Directory.Exists(@"D:\Project\Ermiya_Download_Manager") && primaryPath != projectRootFile)
-                {
-                    try { File.WriteAllText(projectRootFile, json); } catch {}
-                }
+                Directory.CreateDirectory(primaryDir);
             }
-            catch (Exception ex)
+
+            var tmpPath = primaryPath + $".tmp.{Environment.ProcessId}";
+            var bakPath = primaryPath + ".bak";
+            File.WriteAllText(tmpPath, json);
+            if (File.Exists(primaryPath))
             {
-                System.Diagnostics.Debug.WriteLine($"Failed to persist settings to disk: {ex.Message}");
+                try { File.Copy(primaryPath, bakPath, true); } catch { }
             }
+            File.Move(tmpPath, primaryPath, true);
         }
     }
 
@@ -150,6 +150,9 @@ namespace ErmiyaDesktop
 
         [JsonPropertyName("browser_extension_path")]
         public string BrowserExtensionPath { get; set; } = "";
+
+        [JsonPropertyName("browser_extension_id")]
+        public string BrowserExtensionId { get; set; } = "";
 
         [JsonPropertyName("file_types")]
         public string FileTypes { get; set; } = "3GP 7Z AAC ACE AI AIF ARJ ASF AVI BIN BZ2 DMG DOC DOCX EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PPT PPTX PSD QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF TS TXT WAV WMA WMV XLS XLSX Z ZIP";
@@ -330,5 +333,47 @@ namespace ErmiyaDesktop
 
         [JsonPropertyName("language")]
         public string Language { get; set; } = "en";
+    }
+
+    public class ChunkStatus
+    {
+        [JsonPropertyName("start")]
+        public ulong Start { get; set; }
+
+        [JsonPropertyName("end")]
+        public ulong End { get; set; }
+
+        [JsonPropertyName("downloaded")]
+        public ulong Downloaded { get; set; }
+    }
+
+    public class JobStatus
+    {
+        [JsonPropertyName("id")]
+        public ulong Id { get; set; }
+
+        [JsonPropertyName("url")]
+        public string Url { get; set; } = string.Empty;
+
+        [JsonPropertyName("file_name")]
+        public string FileName { get; set; } = string.Empty;
+
+        [JsonPropertyName("save_path")]
+        public string SavePath { get; set; } = string.Empty;
+
+        [JsonPropertyName("queue")]
+        public string Queue { get; set; } = "main";
+
+        [JsonPropertyName("total_size")]
+        public ulong? TotalSize { get; set; }
+
+        [JsonPropertyName("downloaded")]
+        public ulong Downloaded { get; set; }
+
+        [JsonPropertyName("status_text")]
+        public string StatusText { get; set; } = string.Empty;
+
+        [JsonPropertyName("chunks")]
+        public ChunkStatus[] Chunks { get; set; } = Array.Empty<ChunkStatus>();
     }
 }
