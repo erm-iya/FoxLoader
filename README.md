@@ -46,12 +46,12 @@
 
 Download the latest pre-compiled bundle from the [Releases](https://github.com/erm-iya/FoxLoader/releases) page:
 
-1. Extract `FoxLoader_v1.0_Windows_x64.zip`.
-2. Run `FoxLoader_Setup_v1.0.exe` to install FoxLoader (or run `ErmiyaDesktop.exe` from the installed folder).
+1. Extract `FoxLoader_v1.6.0_Windows_x64.zip`.
+2. Run `FoxLoader_Setup_v1.6.0.exe` to install FoxLoader (or run `ErmiyaDesktop.exe` from the installed folder).
 3. (Optional) Set your extension ID in `native_host_manifest.json` (`allowed_origins`), then run `register_browser_integration.bat` to register Chrome, Edge, and Brave Native Messaging.
 4. Load the `extension/` folder in Chrome / Edge via `chrome://extensions` (Developer Mode > Load unpacked). For Firefox, copy `manifest.firefox.json` over `manifest.json` when loading the add-on.
 
-### Automatic link detection (extension 1.3.0)
+### Automatic link detection (extension 1.6.0)
 
 After reloading the unpacked extension, refresh open web pages. The **Download links** switch is on by default and works independently of **Intercept Downloads** and **Media & Video Sniffer**. **Exclude Site** suppresses automatic detection on that site and its subdomains. The list stays in the tab; detection makes no requests to file servers. **Send** forwards only the selected URL and suggested filename to the configured local core. A receipt confirms delivery to the core; review the destination in FoxLoader before starting the download.
 

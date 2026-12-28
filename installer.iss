@@ -1,6 +1,6 @@
 ; Script generated for FoxLoader Inno Setup 7
 #define MyAppName "FoxLoader"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.6.0"
 #define MyAppPublisher "Ermiya Heidari (erm-iya)"
 #define MyAppURL "https://github.com/erm-iya/FoxLoader"
 #define MyAppExeName "ErmiyaDesktop.exe"
@@ -17,7 +17,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=ReleaseBundle
-OutputBaseFilename=FoxLoader_Setup_v1.3.0
+OutputBaseFilename=FoxLoader_Setup_v1.6.0
 SetupIconFile=windows\Assets\AppIcon.ico
 UninstallDisplayIcon={app}\Assets\AppIcon.ico
 Compression=lzma2/ultra64

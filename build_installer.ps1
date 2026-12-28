@@ -5,7 +5,7 @@
 
 $ErrorActionPreference = "Stop"
 
-$AppVersion = "1.3.0"
+$AppVersion = "1.6.0"
 $OutputDir = "ReleaseOutput"
 $BundleStaging = "ZipBundle"
 $InstallerDir = "ReleaseBundle"

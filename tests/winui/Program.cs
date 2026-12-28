@@ -42,7 +42,7 @@ internal static class Program
             new("S07: TrayManager handles TaskbarCreated, NIN_KEYSELECT, WM_CONTEXTMENU and IsCreated guard", () => CheckS07TrayInvariants(repoRoot)),
             new("W14: SmartDownloadIntelligence preserves query identity, checks file existence, and compares versions numerically", CheckW14DuplicateAndVersion),
             new("W15: SmartDownloadIntelligence handles 1x02, S01E02 query safety, .r00, and 20-part missing-gap probing", CheckW15SeriesAndMultiPart),
-            new("B02 & B04: Release inputs are unignored, SDK versions are pinned, and all component versions equal 1.3.0", () => CheckB02AndB04Packaging(repoRoot)),
+            new("B02 & B04: Release inputs are unignored, SDK versions are pinned, and all component versions equal 1.6.0", () => CheckB02AndB04Packaging(repoRoot)),
         };
 
         var knownRepro = new List<TestCase>
@@ -448,23 +448,23 @@ internal static class Program
         var csproj = File.ReadAllText(Path.Combine(repoRoot, "windows", "ErmiyaDesktop.csproj"));
         if (csproj.Contains("Version=\"*\"", StringComparison.Ordinal))
             throw new InvalidOperationException("B02: ErmiyaDesktop.csproj still contains unpinned Version=\"*\"");
-        if (!csproj.Contains("<Version>1.3.0</Version>", StringComparison.Ordinal))
-            throw new InvalidOperationException("B04: ErmiyaDesktop.csproj missing <Version>1.3.0</Version>");
+        if (!csproj.Contains("<Version>1.6.0</Version>", StringComparison.Ordinal))
+            throw new InvalidOperationException("B04: ErmiyaDesktop.csproj missing <Version>1.6.0</Version>");
 
         var cargoToml = File.ReadAllText(Path.Combine(repoRoot, "core", "Cargo.toml"));
-        if (!cargoToml.Contains("version = \"1.3.0\"", StringComparison.Ordinal))
-            throw new InvalidOperationException("B04: core/Cargo.toml version is not 1.3.0");
+        if (!cargoToml.Contains("version = \"1.6.0\"", StringComparison.Ordinal))
+            throw new InvalidOperationException("B04: core/Cargo.toml version is not 1.6.0");
 
         var iss = File.ReadAllText(Path.Combine(repoRoot, "installer.iss"));
-        if (!iss.Contains("#define MyAppVersion \"1.3.0\"", StringComparison.Ordinal))
-            throw new InvalidOperationException("B04: installer.iss MyAppVersion is not 1.3.0");
+        if (!iss.Contains("#define MyAppVersion \"1.6.0\"", StringComparison.Ordinal))
+            throw new InvalidOperationException("B04: installer.iss MyAppVersion is not 1.6.0");
 
         var appx = File.ReadAllText(Path.Combine(repoRoot, "windows", "Package.appxmanifest"));
-        if (!appx.Contains("Version=\"1.3.0.0\"", StringComparison.Ordinal))
-            throw new InvalidOperationException("B04: Package.appxmanifest Version is not 1.3.0.0");
+        if (!appx.Contains("Version=\"1.6.0.0\"", StringComparison.Ordinal))
+            throw new InvalidOperationException("B04: Package.appxmanifest Version is not 1.6.0.0");
 
         var buildPs1 = File.ReadAllText(Path.Combine(repoRoot, "build_installer.ps1"));
-        if (!buildPs1.Contains("$AppVersion = \"1.3.0\"", StringComparison.Ordinal) || !buildPs1.Contains("isolated test harness", StringComparison.Ordinal))
-            throw new InvalidOperationException("B02/B04: build_installer.ps1 missing version 1.3.0 or test-harness guard");
+        if (!buildPs1.Contains("$AppVersion = \"1.6.0\"", StringComparison.Ordinal) || !buildPs1.Contains("isolated test harness", StringComparison.Ordinal))
+            throw new InvalidOperationException("B02/B04: build_installer.ps1 missing version 1.6.0 or test-harness guard");
     }
 }

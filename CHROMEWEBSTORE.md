@@ -48,5 +48,6 @@ Before submission: confirm publisher, contact, visibility and regions; publish a
 | Version | Date | Change | Status |
 |---|---|---|---|
 | 1.3.0 | 2026-12-26 | Automatic link discovery, per-tab counts, search, manual review and localized controls. No new permissions. | Draft |
+| 1.6.0 | 2026-12-28 | Multi-window Send button fix, hash-safe discovery index, DOM XSS hardening (zero `innerHTML` sinks), and version parity with FoxLoader Desktop v1.6.0. | Draft |
 
 Restricted pages and script-only actions may have no results. Automatic link handoff needs a running core. Review the existing interception fallback and desktop data-integrity findings before distribution. Store review history is unknown.
